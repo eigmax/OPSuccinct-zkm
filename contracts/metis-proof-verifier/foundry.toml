@@ -8,6 +8,3 @@ evm_version = "prague"
 fs_permissions = []
 remappings = ["@zkm-contracts/=../lib/zkm-contracts/contracts/src/"]
 allow_paths = ["../lib/zkm-contracts"]
-
-[fmt]
-ignore = ["test/metis/Lib_MerkleTree.sol"]

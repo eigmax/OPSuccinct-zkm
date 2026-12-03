@@ -47,9 +47,9 @@ bytes and the verification transaction is cheaper; deployment is unchanged:
 | of which calldata (182 KB packet) | 2,845,696 |
 | Deployment, all modules | 144,547,906 |
 
-The measurements above call the terminal's `verify` directly. On chain the
-oracle reaches it through `ZirenShrinkZKMVerifier` (`src/`), which implements
-`IZKMVerifierWithHash` from
+The measurements above call the terminal's `verify` directly. On chain, Metis
+settlement reaches it through `MetisZkmProofVerifier`, `ZKMVerifierGateway` and
+`ZirenShrinkZKMVerifier` (`src/`). The adapter implements `IZKMVerifierWithHash` from
 [zkm-contracts](https://github.com/ProjectZKM/zkm-contracts) so that
 `ZKMVerifierGateway` can route shrink proofs next to the released Groth16 and
 PLONK verifiers. The adapter adds a selector check, a program-key check and the
@@ -69,7 +69,7 @@ carries its own Groth16 verifier.
 
 For a fixed approved profile, proof geometry does not grow with the guest
 workload. Exact gas still depends on the build and encoded packet; the Ethereum
-fixture above is not a complete Metis oracle measurement. Rerun for each approved
+fixture above is not a complete Metis settlement measurement. Rerun for each approved
 build and representative proof. See the [cost model](../../docs/bridge.md#cost-model) for
 publication costs and explicitly estimated proof-submission budgets.
 
@@ -176,8 +176,8 @@ neither the on-chain verifier nor Ziren's native verifier.
 Kernel, WHIR, math and constructor-created helper code is pinned. Calls use
 `STATICCALL`; frame bounds restrict register updates and prevent replacing proof
 bytes or the expected statement. Partial installation does not authorize proof
-acceptance. The bridge's output oracle computes the expected digest from its authenticated
-statement and accepted predecessor before calling the approved entry.
+acceptance. Metis `L1Settlement` builds the public values from its authenticated
+state and accepted predecessor; the digest is `sha256` of those exact bytes.
 
 ### Compiler tuning
 
