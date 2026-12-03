@@ -1,0 +1,3 @@
+[submodule "contracts/lib/zkm-contracts"]
+	path = contracts/lib/zkm-contracts
+	url = https://github.com/ProjectZKM/zkm-contracts

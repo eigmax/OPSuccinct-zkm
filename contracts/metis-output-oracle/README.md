@@ -16,16 +16,20 @@ without a proof. A prover then calls `proposeL2Output`, which:
    cannot pick the claim (at most 64 batches per proof);
 3. builds `MetisAggregationOutputs` from those hashes, the proven predecessor,
    a checkpointed L1 block hash, the configuration and the prover address;
-4. calls the approved [Ziren shrink verifier](../ziren-shrink-verifier/) with
-   `sha256(abi.encode(outputs))`, and records every batch's header hash as
-   proven only if it accepts.
+4. calls `IZKMVerifier(verifier).verifyProof(aggregationVkey, abi.encode(outputs), proof)`
+   and records every batch's header hash as proven only if it does not revert.
+   `verifier` is normally the `ZKMVerifierGateway` of
+   [zkm-contracts](https://github.com/ProjectZKM/zkm-contracts), which routes on
+   the proof's 4-byte selector to a released Ziren Groth16/PLONK verifier or to
+   [`ZirenShrinkZKMVerifier`](../ziren-shrink-verifier/); each checks the proof
+   against `sha256(abi.encode(outputs))`.
 
 `isProven(header)` and `isProvenHash(index, hash)` are the finality checks for
 the messenger.
 
 | OP Succinct | This oracle |
 | --- | --- |
-| `aggregationVkey` in `OpSuccinctConfig` | `verifier`: the entry pins the guest key, exit code and recursion root |
+| `aggregationVkey` in `OpSuccinctConfig`, global `verifier` (`ISP1Verifier`, SP1 gateway) | Same: `aggregationVkey` in `OpSuccinctConfig`, global `verifier` (`IZKMVerifier`, `ZKMVerifierGateway`), `updateVerifier` |
 | Caller supplies `_outputRoot`, `_l2BlockNumber` | Caller supplies `_endBatchIndex`; header hashes come from the SCC |
 | `l2Outputs` array | `provenBatches[batchIndex]` = SCC header hash |
 | Optimistic mode, dispute game factory | None: elapsed time never finalizes a batch |
@@ -74,13 +78,16 @@ final: canonical, outside the fraud window, not disputed and ending before
 
 ## Gas and tests
 
-Proving 64 batches costs the oracle 1,575,532 gas beyond verification in the
+Proving 64 batches costs the oracle 1,578,294 gas beyond verification in the
 tests (warm SCC storage; cold mainnet reads add about 2,100 per batch). Comparing
 this with the 3,109,177 gas left after the recorded 13,668,039-gas standalone
 verification suggests sufficient room under the 16,777,216 transaction cap.
 It is a component estimate, not a complete Metis transaction measurement; verify
 the real guest, verifier and oracle together. The [cost model](../../docs/bridge.md#cost-model)
-states the assumptions used for submission-frequency budgets.
+states the assumptions used for submission-frequency budgets. Routing through
+`ZKMVerifierGateway` and `ZirenShrinkZKMVerifier` adds a selector lookup, an
+external call and a SHA-256 of the public values to the standalone figure; it is
+not yet measured against a real proof.
 
 ```sh
 forge test --root contracts/metis-output-oracle
@@ -89,5 +96,8 @@ forge test --root contracts/metis-output-oracle
 The tests use mainnet batches 47399 and 47400 of chain 1088 to check the header
 hash against the SCC's stored hashes, and prove a batch from a mainnet anchor.
 `MetisSCCHarness` reproduces the SCC's header construction and finality views;
-the verifier is a mock that accepts one digest. An end-to-end run with a real
-verifier needs a guest that commits these public values.
+the verifier is a mock `IZKMVerifierWithHash` that accepts one (program key,
+digest, proof) triple, called directly and through a real `ZKMVerifierGateway`
+(unknown and frozen routes are refused). An end-to-end run with a real verifier
+needs a guest that commits these public values. Run
+`git submodule update --init --recursive` first.

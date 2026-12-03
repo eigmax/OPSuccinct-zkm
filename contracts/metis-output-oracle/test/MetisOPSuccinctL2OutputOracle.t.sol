@@ -5,6 +5,9 @@ import {MetisOPSuccinctL2OutputOracle as Oracle} from "../src/MetisOPSuccinctL2O
 import {IMVMStateCommitmentChain} from "../src/metis/IMVMStateCommitmentChain.sol";
 import {Lib_OVMCodec} from "../src/metis/Lib_OVMCodec.sol";
 import {MetisSCCHarness} from "./MetisSCCHarness.sol";
+import {IZKMVerifier, IZKMVerifierWithHash} from "@zkm-contracts/IZKMVerifier.sol";
+import {ZKMVerifierGateway} from "@zkm-contracts/ZKMVerifierGateway.sol";
+import {IZKMVerifierGatewayErrors} from "@zkm-contracts/IZKMVerifierGateway.sol";
 
 interface Vm {
     function warp(uint256) external;
@@ -14,19 +17,30 @@ interface Vm {
     function expectRevert(bytes calldata) external;
 }
 
-/// Accepts exactly one (packet, digest) pair, like an approved verifier entry
-/// accepts exactly the proofs of its pinned guest.
-contract MockVerifier {
-    bytes32 public expectedDigest;
-    bytes32 public expectedPacketHash;
+/// Accepts exactly one (program key, public values digest, proof) triple and
+/// reverts otherwise, as a Ziren verifier accepts exactly the proofs of a program.
+/// The selector is the first 4 bytes of the proof, as with `ZKMVerifierGateway`.
+contract MockVerifier is IZKMVerifierWithHash {
+    error Rejected();
 
-    function expect(bytes calldata packet, bytes32 digest) external {
-        expectedPacketHash = keccak256(packet);
+    bytes32 public expectedVkey;
+    bytes32 public expectedDigest;
+    bytes32 public expectedProofHash;
+
+    function VERIFIER_HASH() external pure returns (bytes32) {
+        return 0x0102030400000000000000000000000000000000000000000000000000000000;
+    }
+
+    function expect(bytes32 vkey, bytes calldata proof, bytes32 digest) external {
+        expectedVkey = vkey;
+        expectedProofHash = keccak256(proof);
         expectedDigest = digest;
     }
 
-    function verify(bytes calldata packet, bytes32 digest) external view returns (bool) {
-        return digest == expectedDigest && keccak256(packet) == expectedPacketHash;
+    function verifyProof(bytes32 vkey, bytes calldata publicValues, bytes calldata proof) external view {
+        if (vkey != expectedVkey || sha256(publicValues) != expectedDigest || keccak256(proof) != expectedProofHash) {
+            revert Rejected();
+        }
     }
 }
 
@@ -37,10 +51,12 @@ contract MetisOPSuccinctL2OutputOracleTest {
     uint256 constant WINDOW = 604800;
     uint256 constant L1_BLOCK = 100;
     bytes32 constant L1_HASH = keccak256("l1 head");
+    bytes32 constant AGG_VKEY = keccak256("aggregation vkey");
     bytes32 constant RANGE_VKEY = keccak256("range vkey");
     bytes32 constant ROLLUP_CONFIG = keccak256("metis rollup config");
     address constant PROVER = address(0xBEEF);
     address constant OWNER = address(0xA11CE);
+    /// Selector 0x01020304 (the mock's VERIFIER_HASH prefix), then the proof.
     bytes constant PACKET = hex"0102030405";
     bytes32 constant NAME = keccak256("opsuccinct_genesis");
 
@@ -110,7 +126,8 @@ contract MetisOPSuccinctL2OutputOracleTest {
             l2ChainId: CHAIN_ID,
             startingBatchHeader: _start,
             fallbackTimeout: 1 days,
-            genesisConfig: Oracle.OpSuccinctConfig(address(verifier), RANGE_VKEY, ROLLUP_CONFIG)
+            verifier: address(verifier),
+            genesisConfig: Oracle.OpSuccinctConfig(AGG_VKEY, RANGE_VKEY, ROLLUP_CONFIG)
         });
     }
 
@@ -159,6 +176,7 @@ contract MetisOPSuccinctL2OutputOracleTest {
     function expectRange(uint256 from, uint256 count) internal {
         bytes32 pre = oracle.provenBatches(headers[from].batchIndex - 1);
         verifier.expect(
+            AGG_VKEY,
             PACKET,
             digest(pre, headers[from].batchIndex, headers[from + count - 1].batchIndex, commitment(from, count), PROVER)
         );
@@ -185,7 +203,7 @@ contract MetisOPSuccinctL2OutputOracleTest {
         Oracle o = new Oracle(params(mainnet, anchor));
         o.checkpointBlockHash(L1_BLOCK);
 
-        verifier.expect(PACKET, digest(anchorHash, 47400, 47400, keccak256(abi.encodePacked(nextHash)), PROVER));
+        verifier.expect(AGG_VKEY, PACKET, digest(anchorHash, 47400, 47400, keccak256(abi.encodePacked(nextHash)), PROVER));
         o.proposeL2Output(NAME, 47400, L1_BLOCK, PACKET, PROVER);
         require(o.isProven(next) && o.latestBatchIndex() == 47400, "mainnet batch not proven");
     }
@@ -230,12 +248,15 @@ contract MetisOPSuccinctL2OutputOracleTest {
             sha256(abi.encode(L1_HASH))
         ];
         for (uint256 i; i < wrong.length; ++i) {
-            verifier.expect(PACKET, wrong[i]);
-            vm.expectRevert(abi.encodeWithSelector(Oracle.InvalidProof.selector));
+            verifier.expect(AGG_VKEY, PACKET, wrong[i]);
+            vm.expectRevert(abi.encodeWithSelector(MockVerifier.Rejected.selector));
             propose(2);
         }
-        verifier.expect(hex"ff", digest(pre, 1, 2, c, PROVER));
-        vm.expectRevert(abi.encodeWithSelector(Oracle.InvalidProof.selector));
+        verifier.expect(AGG_VKEY, hex"ff", digest(pre, 1, 2, c, PROVER));
+        vm.expectRevert(abi.encodeWithSelector(MockVerifier.Rejected.selector));
+        propose(2);
+        verifier.expect(RANGE_VKEY, PACKET, digest(pre, 1, 2, c, PROVER));
+        vm.expectRevert(abi.encodeWithSelector(MockVerifier.Rejected.selector));
         propose(2);
     }
 
@@ -314,18 +335,23 @@ contract MetisOPSuccinctL2OutputOracleTest {
     }
 
     function testOnlyOwnerAdministers() public {
-        Oracle.OpSuccinctConfig memory config = Oracle.OpSuccinctConfig(address(verifier), RANGE_VKEY, ROLLUP_CONFIG);
+        Oracle.OpSuccinctConfig memory config = Oracle.OpSuccinctConfig(AGG_VKEY, RANGE_VKEY, ROLLUP_CONFIG);
         vm.expectRevert(abi.encodeWithSelector(Oracle.NotOwner.selector));
         oracle.addOpSuccinctConfig(keccak256("v2"), config);
         vm.expectRevert(abi.encodeWithSelector(Oracle.NotOwner.selector));
         oracle.addProposer(address(0xCAFE));
+        vm.expectRevert(abi.encodeWithSelector(Oracle.NotOwner.selector));
+        oracle.updateVerifier(address(verifier));
 
         vm.prank(OWNER);
         vm.expectRevert(abi.encodeWithSelector(Oracle.ConfigExists.selector));
         oracle.addOpSuccinctConfig(NAME, config);
         vm.prank(OWNER);
         vm.expectRevert(abi.encodeWithSelector(Oracle.InvalidConfig.selector));
-        oracle.addOpSuccinctConfig(keccak256("v2"), Oracle.OpSuccinctConfig(address(0x1234), RANGE_VKEY, ROLLUP_CONFIG));
+        oracle.addOpSuccinctConfig(keccak256("v2"), Oracle.OpSuccinctConfig(bytes32(0), RANGE_VKEY, ROLLUP_CONFIG));
+        vm.prank(OWNER);
+        vm.expectRevert(abi.encodeWithSelector(Oracle.InvalidVerifier.selector));
+        oracle.updateVerifier(address(0x1234));
         vm.prank(OWNER);
         oracle.deleteOpSuccinctConfig(NAME);
 
@@ -333,6 +359,29 @@ contract MetisOPSuccinctL2OutputOracleTest {
         expectRange(0, 1);
         vm.expectRevert(abi.encodeWithSelector(Oracle.InvalidConfig.selector));
         propose(1);
+    }
+
+    /// The oracle verifies through `ZKMVerifierGateway`, which routes on the
+    /// proof's selector and refuses unknown or frozen routes.
+    function testVerifiesThroughGateway() public {
+        ZKMVerifierGateway gateway = new ZKMVerifierGateway(address(this));
+        vm.prank(OWNER);
+        oracle.updateVerifier(address(gateway));
+        require(oracle.verifier() == address(gateway), "verifier not updated");
+
+        appendBatches(2);
+        expectRange(0, 1);
+        vm.expectRevert(abi.encodeWithSelector(IZKMVerifierGatewayErrors.RouteNotFound.selector, bytes4(0x01020304)));
+        propose(1);
+
+        gateway.addRoute(address(verifier));
+        propose(1);
+        require(oracle.isProven(headers[0]), "gateway proof not accepted");
+
+        gateway.freezeRoute(bytes4(0x01020304));
+        expectRange(1, 1);
+        vm.expectRevert(abi.encodeWithSelector(IZKMVerifierGatewayErrors.RouteIsFrozen.selector, bytes4(0x01020304)));
+        propose(2);
     }
 
     /// Oracle work besides proof verification must fit in the 3,109,177 gas

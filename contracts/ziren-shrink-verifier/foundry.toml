@@ -10,3 +10,5 @@ evm_version = "prague"
 gas_limit = 100000000000
 code_size_limit = 100000
 fs_permissions = []
+remappings = ["@zkm-contracts/=../lib/zkm-contracts/contracts/src/"]
+allow_paths = ["../lib/zkm-contracts"]

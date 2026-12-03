@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.30;
 
-import {IZirenProofVerifier} from "@ziren-shared/IZirenProofVerifier.sol";
+import {IZKMVerifier} from "@zkm-contracts/IZKMVerifier.sol";
 import {MetisAggregationOutputs} from "./lib/Types.sol";
 import {IChainStorageContainer, IMVMStateCommitmentChain} from "./metis/IMVMStateCommitmentChain.sol";
 import {Lib_OVMCodec} from "./metis/Lib_OVMCodec.sol";
@@ -11,16 +11,17 @@ import {Lib_OVMCodec} from "./metis/Lib_OVMCodec.sol";
 ///         `OPSuccinctL2OutputOracle`. The Metis proposer still appends state
 ///         batches to `MVM_StateCommitmentChain`; this contract marks a
 ///         contiguous range of those canonical batches proven once a Ziren
-///         shrink proof of their derivation and execution verifies.
+///         proof of their derivation and execution verifies.
 /// @dev Differences from OP Succinct: the claim is read from the SCC instead
-///      of supplied by the caller, `OpSuccinctConfig.verifier` replaces
-///      `aggregationVkey` because the verifier entry pins the guest key, and
-///      there is no optimistic mode: elapsed time never finalizes a batch.
+///      of supplied by the caller, and there is no optimistic mode: elapsed
+///      time never finalizes a batch. Proofs are checked as in OP Succinct:
+///      `verifier` is a Ziren `IZKMVerifier`, normally the `ZKMVerifierGateway`
+///      of `zkm-contracts`, called with the configuration's `aggregationVkey`.
 contract MetisOPSuccinctL2OutputOracle {
     /// @notice Configuration parameters for OP Succinct verification.
     struct OpSuccinctConfig {
-        /// @notice Approved Ziren shrink verifier entry for the aggregation guest.
-        address verifier;
+        /// @notice Ziren program key of the aggregation guest.
+        bytes32 aggregationVkey;
         /// @notice Commitment to the range program key the aggregation guest accepts.
         bytes32 rangeVkeyCommitment;
         /// @notice Hash of the Metis rollup configuration, preventing cross-chain replay.
@@ -36,6 +37,8 @@ contract MetisOPSuccinctL2OutputOracle {
         /// @notice A legacy batch already final under the fraud-window rules.
         Lib_OVMCodec.ChainBatchHeader startingBatchHeader;
         uint256 fallbackTimeout;
+        /// @notice Ziren verifier, normally the `ZKMVerifierGateway`.
+        address verifier;
         OpSuccinctConfig genesisConfig;
     }
 
@@ -54,6 +57,9 @@ contract MetisOPSuccinctL2OutputOracle {
     uint256 public immutable fallbackTimeout;
 
     address public owner;
+    /// @notice Ziren verifier every proof is checked by, normally the
+    ///         `ZKMVerifierGateway`, which routes on the proof's 4-byte selector.
+    address public verifier;
     mapping(address => bool) public approvedProposers;
     mapping(bytes32 => OpSuccinctConfig) public opSuccinctConfigs;
     /// @notice A trusted mapping of L1 block numbers to block hashes.
@@ -71,8 +77,9 @@ contract MetisOPSuccinctL2OutputOracle {
         address proverAddress
     );
     event OpSuccinctConfigUpdated(
-        bytes32 indexed configName, address verifier, bytes32 rangeVkeyCommitment, bytes32 rollupConfigHash
+        bytes32 indexed configName, bytes32 aggregationVkey, bytes32 rangeVkeyCommitment, bytes32 rollupConfigHash
     );
+    event VerifierUpdated(address indexed oldVerifier, address indexed newVerifier);
     event OpSuccinctConfigDeleted(bytes32 indexed configName);
     event ProposerUpdated(address indexed proposer, bool added);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
@@ -86,7 +93,7 @@ contract MetisOPSuccinctL2OutputOracle {
     error InvalidBatchRange();
     error BatchNotCanonical(uint256 batchIndex);
     error BatchNotFinal();
-    error InvalidProof();
+    error InvalidVerifier();
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner();
@@ -118,6 +125,7 @@ contract MetisOPSuccinctL2OutputOracle {
 
         owner = _params.owner;
         emit OwnershipTransferred(address(0), _params.owner);
+        _setVerifier(_params.verifier);
         approvedProposers[_params.proposer] = true;
         emit ProposerUpdated(_params.proposer, true);
         _addOpSuccinctConfig(GENESIS_CONFIG_NAME, _params.genesisConfig);
@@ -127,7 +135,7 @@ contract MetisOPSuccinctL2OutputOracle {
     /// @param _configName Approved configuration to verify under.
     /// @param _endBatchIndex Last batch the proof covers; it must already be in the SCC.
     /// @param _l1BlockNumber Checkpointed L1 block whose hash the guest used as its L1 head.
-    /// @param _proof Ziren shrink proof packet for the verifier entry.
+    /// @param _proof Ziren proof bytes: the 4-byte verifier selector, then the proof.
     /// @param _proverAddress Prover bound into the public values.
     function proposeL2Output(
         bytes32 _configName,
@@ -142,7 +150,7 @@ contract MetisOPSuccinctL2OutputOracle {
         ) revert NotApprovedProposer();
 
         OpSuccinctConfig memory config = opSuccinctConfigs[_configName];
-        if (config.verifier == address(0)) revert InvalidConfig();
+        if (config.aggregationVkey == bytes32(0)) revert InvalidConfig();
 
         bytes32 l1BlockHash = historicBlockHashes[_l1BlockNumber];
         if (l1BlockHash == bytes32(0)) revert L1BlockHashNotCheckpointed();
@@ -169,9 +177,8 @@ contract MetisOPSuccinctL2OutputOracle {
             rangeVkeyCommitment: config.rangeVkeyCommitment,
             proverAddress: _proverAddress
         });
-        if (!IZirenProofVerifier(config.verifier).verify(_proof, sha256(abi.encode(publicValues)))) {
-            revert InvalidProof();
-        }
+        // Reverts unless the proof verifies against sha256(abi.encode(publicValues)).
+        IZKMVerifier(verifier).verifyProof(config.aggregationVkey, abi.encode(publicValues), _proof);
 
         for (uint256 i; i < hashes.length; ++i) {
             provenBatches[start + i] = hashes[i];
@@ -208,6 +215,11 @@ contract MetisOPSuccinctL2OutputOracle {
         emit OpSuccinctConfigDeleted(_configName);
     }
 
+    /// @notice Replaces the Ziren verifier, for example to move to a new gateway.
+    function updateVerifier(address _verifier) external onlyOwner {
+        _setVerifier(_verifier);
+    }
+
     function addProposer(address _proposer) external onlyOwner {
         approvedProposers[_proposer] = true;
         emit ProposerUpdated(_proposer, true);
@@ -224,11 +236,20 @@ contract MetisOPSuccinctL2OutputOracle {
     }
 
     function _addOpSuccinctConfig(bytes32 _configName, OpSuccinctConfig memory _config) internal {
-        if (_configName == bytes32(0) || _config.verifier.code.length == 0) revert InvalidConfig();
-        if (opSuccinctConfigs[_configName].verifier != address(0)) revert ConfigExists();
+        if (
+            _configName == bytes32(0) || _config.aggregationVkey == bytes32(0)
+                || _config.rangeVkeyCommitment == bytes32(0) || _config.rollupConfigHash == bytes32(0)
+        ) revert InvalidConfig();
+        if (opSuccinctConfigs[_configName].aggregationVkey != bytes32(0)) revert ConfigExists();
         opSuccinctConfigs[_configName] = _config;
         emit OpSuccinctConfigUpdated(
-            _configName, _config.verifier, _config.rangeVkeyCommitment, _config.rollupConfigHash
+            _configName, _config.aggregationVkey, _config.rangeVkeyCommitment, _config.rollupConfigHash
         );
+    }
+
+    function _setVerifier(address _verifier) internal {
+        if (_verifier.code.length == 0) revert InvalidVerifier();
+        emit VerifierUpdated(verifier, _verifier);
+        verifier = _verifier;
     }
 }

@@ -47,20 +47,25 @@ bytes and the verification transaction is cheaper; deployment is unchanged:
 | of which calldata (182 KB packet) | 2,845,696 |
 | Deployment, all modules | 144,547,906 |
 
-The Groth16 terminal is served by `ZirenGroth16ProofVerifier`
-(`contracts/ziren-groth16-verifier`), which calls the Ziren Groth16
-verifier compiled with solc 0.8.30 and the optimizer enabled. Measured on
-2026-11-05 for a Groth16 proof of the fibonacci guest (input 10) on a local Osaka
-Anvil node (`--gas-limit 60000000`):
+The measurements above call the terminal's `verify` directly. On chain the
+oracle reaches it through `ZirenShrinkZKMVerifier` (`src/`), which implements
+`IZKMVerifierWithHash` from
+[zkm-contracts](https://github.com/ProjectZKM/zkm-contracts) so that
+`ZKMVerifierGateway` can route shrink proofs next to the released Groth16 and
+PLONK verifiers. The adapter adds a selector check, a program-key check and the
+`sha256(publicValues)` digest; it is not included in the figures above.
 
-| Cost | Gas |
+| Adapter | Behaviour |
 | --- | --- |
-| Verification transaction | 233,450 |
-| of which calldata (388-byte `verify` call, 260-byte packet) | 5,092 |
-| Deployment, Groth16Verifier | 1,135,523 |
-| Deployment, ZirenGroth16ProofVerifier | 326,771 |
+| `proofBytes` | 4-byte selector (first 4 bytes of `VERIFIER_HASH() = keccak256("ZIREN_COMPACT_SHRINK_KECCAK256_V1")`), then the shrink wire packet |
+| Output digest | `sha256(publicValues)`, unmasked, passed to the terminal |
+| `programVKey` | Must equal the key the adapter was deployed for; the terminal itself pins the application key and recursion root |
+| Failure | Reverts (`WrongVerifierSelector`, `WrongProgramVKey`, `InvalidProof`) |
 
-The verification transaction leaves 207,358 gas for execution.
+The gateway holds one route per selector, so a new shrink profile or application
+key needs a new selector constant and adapter. Groth16 and PLONK proofs use the
+released Ziren v2.1.0 verifiers in zkm-contracts; this repository no longer
+carries its own Groth16 verifier.
 
 For a fixed approved profile, proof geometry does not grow with the guest
 workload. Exact gas still depends on the build and encoded packet; the Ethereum
