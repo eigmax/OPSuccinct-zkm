@@ -48,6 +48,8 @@ jobs:
           toolchain: nightly-2026-09-17
       - name: DA verification against the Metis test vector
         run: cargo test --locked -p metis-da
+      - name: Aggregation checks
+        run: cargo test --locked -p metis-aggregation
       - name: Host tools build
         run: cargo check --locked -p metis-host
 

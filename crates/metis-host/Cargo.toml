@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 metis-da = { path = "../metis-da" }
+metis-aggregation = { path = "../metis-aggregation" }
 alloy-primitives = { version = "1", default-features = false }
 alloy-sol-types = { version = "1", default-features = false }
 anyhow = { workspace = true }

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ziren-shrink-export", "crates/metis-da", "crates/metis-host"]
+members = ["crates/ziren-shrink-export", "crates/metis-da", "crates/metis-aggregation", "crates/metis-host"]
 exclude = ["guest"]
 resolver = "2"
 

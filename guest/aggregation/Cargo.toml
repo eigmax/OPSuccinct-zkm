@@ -1,0 +1,33 @@
+[workspace]
+
+[package]
+name = "metis-aggregation-program"
+description = "Ziren guest joining Metis DA and range proofs into one settlement proof"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+metis-aggregation = { path = "../../crates/metis-aggregation" }
+# Same Ziren branch as the root workspace pin (scripts/check-dependencies.py).
+zkm-zkvm = { git = "https://github.com/ProjectZKM/Ziren.git", branch = "feat/keccak-terminal-evm", features = ["verify"] }
+# Public values digests of the verified sub-proofs (Ziren sha256 precompile patch below).
+sha2 = "0.10"
+# `keccak256` calls the `native_keccak256` hook in src/main.rs (Ziren keccak precompile).
+alloy-primitives = { version = "1", default-features = false, features = ["native-keccak"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[patch.crates-io]
+# Upstream needs `ring` off x86_64, which does not build for the zkVM.
+ethereum_hashing = { path = "../patches/ethereum_hashing" }
+# Precompile patches
+sha2 = { git = "https://github.com/ziren-patches/RustCrypto-hashes", branch = "patch-sha2-0.10.9", package = "sha2" }
+bn = { git = "https://github.com/ziren-patches/bn", branch = "patch-0.6.0-ziren-v2.0.0", package = "substrate-bn" }
+k256 = { git = "https://github.com/ziren-patches/elliptic-curves", branch = "patch-k256-0.13.4-ziren-v2.0.0" }
+p256 = { git = "https://github.com/ziren-patches/elliptic-curves", branch = "patch-p256-0.13.2-ziren-v2.0.0" }
+alloy-primitives-v1-4-1 = { git = "https://github.com/ziren-patches/core.git", package = "alloy-primitives", branch = "patch-alloy-primitives-1.4.1-ziren-v2.0.0" }

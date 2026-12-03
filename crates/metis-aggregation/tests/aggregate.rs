@@ -1,0 +1,481 @@
+//! Aggregation checks on a two-Batch settlement whose first Batch is split
+//! into two range proofs, and vectors shared with Metis and Solidity.
+use alloy_primitives::{B256, U256, b256, keccak256};
+use alloy_sol_types::SolValue;
+use metis_aggregation::{
+    AggregationInput, BATCHES_TAG, OPENING_SETS_TAG, OutboxCheckpoint, REPLAYS_TAG,
+    RangePublicValues, SettlementPublicValues, StateAnchor, aggregate, chain_digest,
+    history_facts_digest, replay_init, vkey_commitment,
+};
+use metis_da::DaPublicValues;
+
+const DA_VKEY: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+const RANGE_VKEY: [u32; 8] = [9, 10, 11, 12, 13, 14, 15, 16];
+
+fn h(label: &str, i: u64) -> B256 {
+    keccak256((label, i).abi_encode())
+}
+
+fn anchor(height: u64) -> StateAnchor {
+    StateAnchor {
+        consensusHeight: height,
+        consensusBlockID: h("block", height),
+        consensusStateRoot: h("cl", height),
+        executionHeight: height,
+        executionBlockHash: h("el", height),
+        executionStateRoot: h("state", height),
+        outbox: OutboxCheckpoint {
+            present: true,
+            identity: h("outbox", 0),
+            root: h("outbox root", height),
+            count: height,
+        },
+    }
+}
+
+fn da(start: u64, end: u64) -> DaPublicValues {
+    DaPublicValues {
+        network: h("network", 0),
+        instance: h("instance", 0),
+        profile: h("profile", 0),
+        sourceProtocolProfile: h("source", 0),
+        daCodecVersion: 1,
+        blockIdDomain: h("domain", 0),
+        batch: h("batch", start),
+        startHeight: start,
+        endHeight: end,
+        parentBlockId: h("block", start - 1),
+        lastBlockId: h("block", end),
+        replay: h("replay", start),
+        openings: h("openings", start),
+    }
+}
+
+/// A range proof of `start..=end` inside `batch`, its accumulator running
+/// from `before` to `after`.
+fn range(
+    batch: &DaPublicValues,
+    start: u64,
+    end: u64,
+    before: B256,
+    after: B256,
+) -> RangePublicValues {
+    RangePublicValues {
+        network: batch.network,
+        instance: batch.instance,
+        profile: batch.profile,
+        batch: batch.batch,
+        rollupConfigHash: h("rollup", 0),
+        startHeight: start,
+        endHeight: end,
+        accumulatorBefore: before,
+        accumulatorAfter: after,
+        historyFactsDigest: history_facts_digest(&facts(start)),
+        parent: anchor(start - 1),
+        post: anchor(end),
+    }
+}
+
+fn facts(start: u64) -> Vec<Vec<u8>> {
+    // Every range consumes the shared fact [0]; the lists are ascending.
+    vec![vec![0], vec![1, start as u8]]
+}
+
+fn a0(d: &DaPublicValues) -> B256 {
+    replay_init(d.network, d.startHeight, d.endHeight, d.parentBlockId)
+}
+
+/// Batches H10..=19 (ranges 10..=14, 15..=19) and H20..=25 (one range).
+struct Scenario {
+    das: Vec<DaPublicValues>,
+    ranges: Vec<RangePublicValues>,
+    facts: Vec<Vec<Vec<u8>>>,
+}
+
+fn scenario() -> Scenario {
+    let (b1, b2) = (da(10, 19), da(20, 25));
+    let mid = h("accumulator", 14);
+    let ranges = vec![
+        range(&b1, 10, 14, a0(&b1), mid),
+        range(&b1, 15, 19, mid, b1.replay),
+        range(&b2, 20, 25, a0(&b2), b2.replay),
+    ];
+    Scenario {
+        das: vec![b1, b2],
+        ranges,
+        facts: vec![facts(10), facts(15), facts(20)],
+    }
+}
+
+impl Scenario {
+    fn input(&self) -> AggregationInput {
+        AggregationInput {
+            da_vkey: DA_VKEY,
+            range_vkey: RANGE_VKEY,
+            da: self.das.iter().map(DaPublicValues::encode).collect(),
+            ranges: self.ranges.iter().map(RangePublicValues::encode).collect(),
+            facts: self.facts.clone(),
+            history_checkpoint_id: [7; 32],
+        }
+    }
+
+    fn run(&self) -> anyhow::Result<SettlementPublicValues> {
+        aggregate(&self.input(), |_, _| {})
+    }
+
+    fn rejects(&self, what: &str) {
+        assert!(self.run().is_err(), "accepted: {what}");
+    }
+}
+
+#[test]
+fn aggregates_two_batches() {
+    let s = scenario();
+    let mut verified = Vec::new();
+    let input = s.input();
+    let out = aggregate(&input, |vkey, bytes| verified.push((*vkey, bytes.to_vec()))).unwrap();
+
+    // Every sub-proof is verified under its program's key, with its exact bytes.
+    let expected: Vec<_> = input
+        .da
+        .iter()
+        .map(|b| (DA_VKEY, b.clone()))
+        .chain(input.ranges.iter().map(|b| (RANGE_VKEY, b.clone())))
+        .collect();
+    assert_eq!(verified, expected);
+
+    let (b1, b2) = (&s.das[0], &s.das[1]);
+    assert_eq!(
+        out,
+        SettlementPublicValues {
+            network: b1.network,
+            instance: b1.instance,
+            profile: b1.profile,
+            batch: chain_digest(BATCHES_TAG, &[b1.batch, b2.batch]).unwrap(),
+            replay: chain_digest(REPLAYS_TAG, &[b1.replay, b2.replay]).unwrap(),
+            openings: chain_digest(OPENING_SETS_TAG, &[b1.openings, b2.openings]).unwrap(),
+            historyCheckpointID: B256::repeat_byte(7),
+            rollupConfigHash: h("rollup", 0),
+            rangeVkeyCommitment: vkey_commitment(&RANGE_VKEY),
+            daVkeyCommitment: vkey_commitment(&DA_VKEY),
+            parent: anchor(9),
+            post: anchor(25),
+        }
+    );
+}
+
+#[test]
+fn one_batch_keeps_its_own_values() {
+    let mut s = scenario();
+    s.das.truncate(1);
+    s.ranges.truncate(2);
+    s.facts.truncate(2);
+    let out = s.run().unwrap();
+    let b1 = &s.das[0];
+    assert_eq!(
+        (out.batch, out.replay, out.openings),
+        (b1.batch, b1.replay, b1.openings)
+    );
+    assert_eq!(out.post, anchor(19));
+}
+
+/// A change that must make aggregation fail.
+type Change = Box<dyn Fn(&mut Scenario)>;
+
+#[test]
+fn rejects_broken_links() {
+    let base = scenario();
+    let cases: Vec<(&str, Change)> = vec![
+        ("no Batch", Box::new(|s| s.das.clear())),
+        (
+            "no range proof",
+            Box::new(|s| {
+                s.ranges.clear();
+                s.facts.clear();
+            }),
+        ),
+        (
+            "missing facts list",
+            Box::new(|s| {
+                s.facts.pop();
+            }),
+        ),
+        ("Batch height gap", Box::new(|s| s.das[1].startHeight = 21)),
+        (
+            "Batch BlockID link",
+            Box::new(|s| s.das[1].parentBlockId = h("other", 0)),
+        ),
+        (
+            "other network",
+            Box::new(|s| s.das[1].network = h("other", 0)),
+        ),
+        (
+            "other instance in a range",
+            Box::new(|s| s.ranges[2].instance = h("other", 0)),
+        ),
+        (
+            "other rollup config",
+            Box::new(|s| s.ranges[1].rollupConfigHash = h("other", 0)),
+        ),
+        (
+            "range starts after A0",
+            Box::new(|s| s.ranges[0].accumulatorBefore = h("other", 0)),
+        ),
+        (
+            "range starts late",
+            Box::new(|s| {
+                s.ranges[0].startHeight = 11;
+                s.ranges[0].parent = anchor(10);
+            }),
+        ),
+        (
+            "range parent off the Batch parent",
+            Box::new(|s| s.ranges[0].parent.consensusBlockID = h("other", 0)),
+        ),
+        (
+            "accumulator gap inside a Batch",
+            Box::new(|s| s.ranges[1].accumulatorBefore = h("other", 0)),
+        ),
+        (
+            "range ends before the Batch",
+            Box::new(|s| s.ranges[1].accumulatorAfter = h("other", 0)),
+        ),
+        (
+            "last BlockID",
+            Box::new(|s| {
+                s.ranges[1].post.consensusBlockID = h("other", 0);
+                s.ranges[2].parent.consensusBlockID = h("other", 0);
+            }),
+        ),
+        (
+            "last BlockID of the last Batch",
+            Box::new(|s| s.ranges[2].post.consensusBlockID = h("other", 0)),
+        ),
+        (
+            "state differs across the Batch boundary",
+            Box::new(|s| s.ranges[2].parent.executionStateRoot = h("other", 0)),
+        ),
+        (
+            "state differs inside a Batch",
+            Box::new(|s| s.ranges[1].parent.outbox.count += 1),
+        ),
+        (
+            "range of another Batch",
+            Box::new(|s| s.ranges[1].batch = s.das[1].batch),
+        ),
+        (
+            "Batch without range proofs",
+            Box::new(|s| {
+                s.ranges.truncate(2);
+                s.facts.truncate(2);
+            }),
+        ),
+        (
+            "range proof beyond the last Batch",
+            Box::new(|s| {
+                // Continues the last state, so only the coverage check rejects it.
+                let next = da(26, 30);
+                s.ranges.push(range(&next, 26, 30, a0(&next), next.replay));
+                s.facts.push(facts(26));
+            }),
+        ),
+        (
+            "range heights against its anchors",
+            Box::new(|s| s.ranges[2].post.consensusHeight = 24),
+        ),
+        ("facts digest", Box::new(|s| s.facts[0].push(vec![9]))),
+        (
+            "unsorted facts",
+            Box::new(|s| {
+                s.facts[0].reverse();
+                s.ranges[0].historyFactsDigest = history_facts_digest(&s.facts[0]);
+            }),
+        ),
+    ];
+    for (what, change) in cases {
+        let mut s = scenario();
+        change(&mut s);
+        s.rejects(what);
+    }
+    base.run().unwrap();
+
+    // Noncanonical public values bytes.
+    let mut input = base.input();
+    input.ranges[0].push(0);
+    assert!(aggregate(&input, |_, _| {}).is_err());
+    let mut input = base.input();
+    input.da[0].push(0);
+    assert!(aggregate(&input, |_, _| {}).is_err());
+}
+
+#[test]
+#[should_panic(expected = "rejected proof")]
+fn a_failed_sub_proof_aborts() {
+    let s = scenario();
+    let bad = s.input().ranges[1].clone();
+    let _ = aggregate(&s.input(), |_, bytes| {
+        if bytes == bad.as_slice() {
+            panic!("rejected proof");
+        }
+    });
+}
+
+/// The Rust struct encodes as `abi.encode` of `SettlementTypes.sol`'s
+/// `SettlementPublicValues`; the hash is of `cast abi-encode` of the same values.
+#[test]
+fn settlement_public_values_abi() {
+    let word = |i: u64| B256::from(U256::from(i));
+    let anchor = |height: u64, base: u64, count: u64| StateAnchor {
+        consensusHeight: height,
+        consensusBlockID: word(base),
+        consensusStateRoot: word(base + 1),
+        executionHeight: height - 1,
+        executionBlockHash: word(base + 2),
+        executionStateRoot: word(base + 3),
+        outbox: OutboxCheckpoint {
+            present: true,
+            identity: word(base + 4),
+            root: word(base + 5),
+            count,
+        },
+    };
+    let v = SettlementPublicValues {
+        network: word(1),
+        instance: word(2),
+        profile: word(3),
+        batch: word(4),
+        replay: word(5),
+        openings: word(6),
+        historyCheckpointID: word(7),
+        rollupConfigHash: word(8),
+        rangeVkeyCommitment: word(9),
+        daVkeyCommitment: word(10),
+        parent: anchor(100, 17, 7),
+        post: anchor(130, 33, 9),
+    };
+    assert_eq!(v.encode().len(), 960);
+    assert_eq!(
+        keccak256(v.encode()),
+        b256!("dd5c5c8392f766bf5cc2bd9209b8d4e4ec745cd56b3579552833b55e22c41aef")
+    );
+}
+
+/// Same vectors as metis `testChainDigestVector` and `chain_digest_matches_solidity`.
+#[test]
+fn chain_digest_vectors() {
+    let (a, b) = (keccak256(b"a"), keccak256(b"b"));
+    assert_eq!(chain_digest(BATCHES_TAG, &[]), None);
+    assert_eq!(chain_digest(BATCHES_TAG, &[a]), Some(a));
+    for (tag, expected) in [
+        (
+            BATCHES_TAG,
+            b256!("b3fcca22893900f3105818da6f3f3bd5d9870650ab79b6370735ea50116663d1"),
+        ),
+        (
+            REPLAYS_TAG,
+            b256!("56ffcc711787e70fa38f1f9209aeda3b140a085b24ffecfd7fc8e4ab1adabc41"),
+        ),
+        (
+            OPENING_SETS_TAG,
+            b256!("5d07e3a52a977b974739a52f3429947a4d83044208afbdc4ac90170f0b59ac20"),
+        ),
+    ] {
+        assert_eq!(chain_digest(tag, &[a, b]), Some(expected));
+    }
+}
+
+/// `replay_init` is Metis's A0: on the one-record segment vector, A0 stepped
+/// over the record gives the Manifest's `replayCommitment`, and the same record
+/// pushed into Metis's `ReplayAccumulator` gives the same value.
+#[test]
+fn replay_init_is_metis_a0() {
+    use metis_da_blob::{
+        BLOB_BYTES, Position, decode_segment,
+        manifest::{BatchManifest, ReplayAccumulator},
+    };
+    use metis_protocol::{BlockIDDomain, Hash};
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("../../metis-da/tests/data/manifest.json")).unwrap();
+    let hash = |name: &str| -> B256 { v[name].as_str().unwrap().parse().unwrap() };
+    let m: BatchManifest = serde_json::from_value(v["Manifest"].clone()).unwrap();
+    let blob: &[u8; BLOB_BYTES] = include_bytes!("../../metis-da/tests/data/blob.bin");
+    let position = Position {
+        network: m.networkInstanceId.0,
+        settlement: hash("Settlement").0,
+        batch: hash("Batch").0,
+        index: 0,
+    };
+    let payload = position
+        .bind(blob, m.blobVersionedHashes[0].0, m.encodedLength as usize)
+        .unwrap()
+        .payload;
+    let raw = decode_segment(&payload, 4 << 20).unwrap();
+    let len = u32::from_le_bytes(raw[..4].try_into().unwrap());
+    let record = &raw[4..];
+    assert_eq!(record.len(), len as usize);
+    assert_eq!(m.startHeight, m.endHeight);
+
+    let a0 = replay_init(
+        m.networkInstanceId,
+        m.startHeight,
+        m.endHeight,
+        m.parentBlockId,
+    );
+    let mut record_hash = keccak256(b"METIS_REPLAY_RECORD_V1").to_vec();
+    record_hash.extend_from_slice(&m.startHeight.to_be_bytes());
+    record_hash.extend_from_slice(&len.to_be_bytes());
+    record_hash.extend_from_slice(record);
+    let mut step = keccak256(b"METIS_REPLAY_STEP_V1").to_vec();
+    step.extend_from_slice(a0.as_slice());
+    step.extend_from_slice(keccak256(record_hash).as_slice());
+    assert_eq!(keccak256(step), m.replayCommitment);
+
+    let mut metis = ReplayAccumulator::new(&m, BlockIDDomain(Hash(hash("BlockDomain").0))).unwrap();
+    assert_eq!(metis.push(record).unwrap(), m.replayCommitment);
+}
+
+/// The word decoders equal alloy's `abi_decode` and reject what it would not
+/// produce: other lengths, nonzero integer padding, bools other than 0 and 1.
+#[test]
+fn word_decoders_are_strict_abi() {
+    use alloy_sol_types::SolType;
+    use metis_aggregation::{decode_da, decode_range};
+    let s = scenario();
+    for da in &s.das {
+        let bytes = da.encode();
+        assert_eq!(&decode_da(&bytes).unwrap(), da);
+        assert_eq!(
+            &<DaPublicValues as SolType>::abi_decode(&bytes).unwrap(),
+            da
+        );
+    }
+    for range in &s.ranges {
+        let bytes = range.encode();
+        assert_eq!(&decode_range(&bytes).unwrap(), range);
+        assert_eq!(
+            &<RangePublicValues as SolType>::abi_decode(&bytes).unwrap(),
+            range
+        );
+    }
+    let da = s.das[0].encode();
+    let range = s.ranges[0].encode();
+    let mut longer = da.clone();
+    longer.extend([0; 32]);
+    assert!(decode_da(&longer).is_err());
+    assert!(decode_da(&da[..da.len() - 1]).is_err());
+    assert!(decode_range(&da).is_err());
+    // daCodecVersion is word 4 (uint32); its padding must be zero.
+    let mut padded = da.clone();
+    padded[4 * 32] = 1;
+    assert!(decode_da(&padded).is_err());
+    // startHeight is word 5 (uint64).
+    let mut padded = range.clone();
+    padded[5 * 32 + 23] = 1;
+    assert!(decode_range(&padded).is_err());
+    // parent.outbox.present is word 16 (bool).
+    let mut flag = range.clone();
+    flag[16 * 32 + 31] = 2;
+    assert!(decode_range(&flag).is_err());
+    flag[16 * 32 + 31] = 0;
+    assert!(!decode_range(&flag).unwrap().parent.outbox.present);
+}

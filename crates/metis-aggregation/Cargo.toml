@@ -1,0 +1,19 @@
+[package]
+name = "metis-aggregation"
+description = "Inputs, checks and public values of the Metis aggregation guest"
+version = { workspace = true }
+edition = "2024"
+license = { workspace = true }
+repository = { workspace = true }
+
+[dependencies]
+metis-da = { path = "../metis-da" }
+alloy-primitives = { version = "1", default-features = false }
+alloy-sol-types = { version = "1", default-features = false }
+serde = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+metis-da-blob = { workspace = true }
+metis-protocol = { workspace = true }
+serde_json = { workspace = true }

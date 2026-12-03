@@ -49,8 +49,10 @@ Read in this order (`ZKMStdin`):
 Committed: `abi.encode(DaPublicValues)` — network, settlement instance, settlement
 profile, source protocol profile, codec version, BlockID domain, BatchID, start
 and end heights, parent and last BlockIDs, replay commitment and openings
-digest. The aggregation guest must check these against its own values,
-including that the BlockID domain is the one of the source profile.
+digest. The aggregation guest ([`guest/aggregation`](../aggregation/)) checks them
+against the range proofs and the adjacent Batches. The BlockID domain needs no
+separate check: the Manifest fixes `parentBlockId` and `lastBlockId`, and another
+domain derives other BlockIDs, so the chain would not end at `lastBlockId`.
 
 ## Build and run
 

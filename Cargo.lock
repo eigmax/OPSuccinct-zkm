@@ -2612,6 +2612,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d97bbf43eb4f088f8ca469930cde17fa036207c9a5e02ccc5107c4e8b17c964"
 
 [[package]]
+name = "metis-aggregation"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "alloy-sol-types",
+ "anyhow",
+ "metis-da",
+ "metis-da-blob",
+ "metis-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "metis-da"
 version = "0.1.0"
 dependencies = [
@@ -2663,6 +2677,7 @@ dependencies = [
  "alloy-sol-types",
  "anyhow",
  "bincode",
+ "metis-aggregation",
  "metis-da",
  "serde_json",
  "zkm-core-executor",
