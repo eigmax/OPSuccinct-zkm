@@ -2,8 +2,11 @@
 pragma solidity ^0.8.30;
 
 // Copies of the Metis settlement types (metis `contracts/contracts/l1/SettlementRange.sol`).
-// `L1Settlement.acceptRange` passes `abi.encode(SettlementPublicValues)` to its
-// range verifier, so the aggregation guest must commit exactly these bytes.
+// `L1Settlement.acceptRange` passes `SettlementPublicValues` to its range
+// verifier, and the aggregation guest must commit exactly `abi.encode` of it.
+// `SettlementPublicValues` adds `rollupConfigHash` and `rangeVkeyCommitment`,
+// which Metis `L1Settlement` does not have yet: it must declare the same struct
+// and fill both fields for the encodings to match.
 
 /// @dev Execution Outbox commitment. When absent, the identity, root and count are zero.
 struct OutboxCheckpoint {
@@ -33,6 +36,10 @@ struct SettlementPublicValues {
     bytes32 replay;
     bytes32 openings;
     bytes32 historyCheckpointID;
+    /// @dev Hash of the Metis rollup configuration the guests replayed under.
+    bytes32 rollupConfigHash;
+    /// @dev Range program key commitment the aggregation guest verified every range proof against.
+    bytes32 rangeVkeyCommitment;
     StateAnchor parent;
     StateAnchor post;
 }
