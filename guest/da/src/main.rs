@@ -1,0 +1,45 @@
+//! Metis DA guest: one proof per Batch (see `metis_da`).
+//!
+//! Input, in order (`ZKMStdin`):
+//! 1. `write(&settlement_instance: [u8; 32])`
+//! 2. `write(&block_id_domain: [u8; 32])`
+//! 3. `write_vec(abi.encode(BatchManifest))`
+//! 4. `write_vec(blobs)`: every blob, 131072 bytes each, in Manifest order
+//!
+//! The byte vectors are read raw rather than through serde, since the blobs
+//! of a Batch can reach 16 MiB.
+//!
+//! Output: `abi.encode(DaPublicValues)`.
+#![no_main]
+zkm_zkvm::entrypoint!(main);
+
+use metis_da::{DaInput, verify};
+
+/// `alloy_primitives::keccak256` with the `native-keccak` feature calls this;
+/// it runs on Ziren's keccak sponge precompile. The streaming
+/// `alloy_primitives::Keccak256` hasher does not use it.
+///
+/// # Safety
+///
+/// `bytes` must be valid for `len` bytes and `output` for 32 bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn native_keccak256(bytes: *const u8, len: usize, output: *mut u8) {
+    let input = unsafe { core::slice::from_raw_parts(bytes, len) };
+    let digest = zkm_zkvm::lib::keccak256::keccak256(input);
+    unsafe { core::ptr::copy_nonoverlapping(digest.as_ptr(), output, 32) };
+}
+
+pub fn main() {
+    let settlement_instance = zkm_zkvm::io::read::<[u8; 32]>();
+    let block_id_domain = zkm_zkvm::io::read::<[u8; 32]>();
+    let manifest = zkm_zkvm::io::read_vec();
+    let blobs = zkm_zkvm::io::read_vec();
+    let input = DaInput {
+        manifest,
+        settlement_instance,
+        block_id_domain,
+        blobs,
+    };
+    let public = verify(&input).expect("DA verification failed");
+    zkm_zkvm::io::commit_slice(&public.encode());
+}

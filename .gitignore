@@ -12,3 +12,5 @@ artifacts/
 .env
 .env.*
 .fleet.token
+# Metis test vector blob (spec/testvectors/da/segment/blob.bin).
+!crates/metis-da/tests/data/blob.bin

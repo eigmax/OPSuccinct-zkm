@@ -1,0 +1,191 @@
+//! The reimplemented blob binding and `verify` equal Metis `metis-da-blob`.
+use alloy_primitives::B256;
+use alloy_sol_types::SolValue;
+use ark_ff::{FftField, Field};
+use metis_da::{
+    BLOB_CAPACITY, DaInput, Manifest, bind,
+    fr::{Domain, Fr},
+    verify,
+};
+use metis_da_blob::{
+    BLOB_BYTES, Position,
+    settlement::{OpeningPosition, opening_digest},
+};
+use metis_protocol::{BlockIDDomain, Hash};
+
+fn hash(v: &serde_json::Value, name: &str) -> [u8; 32] {
+    v[name].as_str().unwrap().parse::<B256>().unwrap().0
+}
+
+fn position(index: u32) -> Position {
+    Position {
+        network: [1; 32],
+        settlement: [2; 32],
+        batch: [3; 32],
+        index,
+    }
+}
+
+/// A blob carrying `used` pseudo-random payload bytes.
+fn blob(seed: u64, used: usize) -> Box<[u8; BLOB_BYTES]> {
+    let mut state = seed;
+    let mut payload = vec![0u8; used];
+    for byte in &mut payload {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *byte = (state >> 56) as u8;
+    }
+    let mut blob = Box::new([0u8; BLOB_BYTES]);
+    for (element, chunk) in blob
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip(payload.chunks(31))
+    {
+        element[1..1 + chunk.len()].copy_from_slice(chunk);
+    }
+    blob
+}
+
+fn assert_same(position: &Position, blob: &[u8; BLOB_BYTES], hash: [u8; 32], used: usize) {
+    let domain = Domain::new();
+    let ours = bind(position, blob, hash, used, &domain).unwrap();
+    let metis = position.bind(blob, hash, used).unwrap();
+    assert_eq!(ours.point, metis.point);
+    assert_eq!(ours.claim, metis.claim);
+    assert_eq!(ours.payload, metis.payload);
+}
+
+#[test]
+fn bind_equals_metis() {
+    let versioned_hash = [1; 32];
+    for (seed, used) in [
+        (1, BLOB_CAPACITY),
+        (2, 1),
+        (3, 1000),
+        (4, BLOB_CAPACITY - 30),
+    ] {
+        assert_same(
+            &position(seed as u32),
+            &blob(seed, used),
+            versioned_hash,
+            used,
+        );
+    }
+    // All-zero blob.
+    assert_same(&position(9), &blob(0, 0), versioned_hash, BLOB_CAPACITY);
+    // The Metis segment vector's blob.
+    let mut vector = Box::new([0u8; BLOB_BYTES]);
+    vector.copy_from_slice(include_bytes!("data/blob.bin"));
+    assert_same(&position(0), &vector, versioned_hash, 1438);
+}
+
+#[test]
+fn bind_rejects_what_metis_rejects() {
+    let domain = Domain::new();
+    let mut nonzero_high = blob(5, 100);
+    nonzero_high[32] = 1;
+    let mut nonzero_padding = blob(5, 100);
+    nonzero_padding[BLOB_BYTES - 1] = 1;
+    for (b, used) in [
+        (&nonzero_high, 100),
+        (&nonzero_padding, 100),
+        (&blob(5, 100), 99),
+        (&blob(5, 100), 0),
+    ] {
+        assert!(bind(&position(0), b, [1; 32], used, &domain).is_err());
+        assert!(position(0).bind(b, [1; 32], used).is_err());
+    }
+}
+
+/// Metis `spec/testvectors/da/blob-position.json`: a sparse blob whose
+/// element 3 holds 7, and its Go-computed z and y.
+#[test]
+fn sparse_vector() {
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("data/blob-position.json")).unwrap();
+    let position = Position {
+        network: hash(&v, "network"),
+        settlement: hash(&v, "settlement"),
+        batch: hash(&v, "batch"),
+        index: v["index"].as_u64().unwrap() as u32,
+    };
+    let mut blob = Box::new([0u8; BLOB_BYTES]);
+    blob[127] = 7;
+    let bound = bind(
+        &position,
+        &blob,
+        hash(&v, "versionedHash"),
+        124,
+        &Domain::new(),
+    )
+    .unwrap();
+    assert_eq!(bound.point, hash(&v, "z"));
+    assert_eq!(bound.claim, hash(&v, "y"));
+}
+
+/// A point on the domain returns the matching value, as in Metis.
+#[test]
+fn evaluation_at_a_root() {
+    let domain = Domain::new();
+    let mut values = vec![Fr::ZERO; 4096];
+    values[3] = Fr::from_ark(ark_bls12_381::Fr::from(7u64));
+    let omega = ark_bls12_381::Fr::get_root_of_unity(4096).unwrap();
+    let point = Fr::from_ark(omega.pow([3072]));
+    assert_eq!(domain.evaluate(&values, point), values[3]);
+}
+
+#[test]
+fn field_arithmetic_matches_ark() {
+    let mut x = ark_bls12_381::Fr::from(3u64);
+    let y = ark_bls12_381::Fr::get_root_of_unity(4096).unwrap();
+    for _ in 0..50 {
+        let (a, b) = (Fr::from_ark(x), Fr::from_ark(y));
+        assert_eq!((a * b).to_ark(), x * y);
+        assert_eq!((a + b).to_ark(), x + y);
+        assert_eq!((a - b).to_ark(), x - y);
+        assert_eq!((b - a).to_ark(), y - x);
+        assert_eq!(a.inverse().to_ark(), x.inverse().unwrap());
+        x = x * x + y;
+    }
+    assert_eq!(Fr::ZERO.inverse(), Fr::ZERO);
+}
+
+/// `verify` produces the openings Metis `bind_replay` produces.
+#[test]
+fn verify_equals_metis_bind_replay() {
+    let v: serde_json::Value = serde_json::from_str(include_str!("data/manifest.json")).unwrap();
+    let manifest: Manifest = serde_json::from_value(v["Manifest"].clone()).unwrap();
+    let blob: &[u8; BLOB_BYTES] = include_bytes!("data/blob.bin");
+    let points = manifest
+        .bind_replay(
+            hash(&v, "Batch").into(),
+            hash(&v, "Settlement").into(),
+            BlockIDDomain(Hash(hash(&v, "BlockDomain"))),
+            std::slice::from_ref(blob),
+            usize::MAX,
+        )
+        .unwrap();
+    let metis = opening_digest(
+        &points
+            .iter()
+            .zip(&manifest.blobVersionedHashes)
+            .enumerate()
+            .map(|(i, ((z, y), h))| OpeningPosition {
+                index: i as u32,
+                versionedHash: *h,
+                z: *z,
+                y: *y,
+            })
+            .collect::<Vec<_>>(),
+    );
+    let ours = verify(&DaInput {
+        manifest: manifest.abi_encode(),
+        settlement_instance: hash(&v, "Settlement"),
+        block_id_domain: hash(&v, "BlockDomain"),
+        blobs: blob.to_vec(),
+    })
+    .unwrap();
+    assert_eq!(ours.openings, metis);
+}

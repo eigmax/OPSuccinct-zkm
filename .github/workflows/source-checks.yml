@@ -39,6 +39,18 @@ jobs:
       - run: cargo test --locked -p ziren-shrink-export --lib
       - run: cargo check --locked -p ziren-shrink-export --features machine --tests
 
+  metis-da:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-09-17
+      - name: DA verification against the Metis test vector
+        run: cargo test --locked -p metis-da
+      - name: Host tools build
+        run: cargo check --locked -p metis-host
+
   solidity:
     runs-on: ubuntu-latest
     steps:

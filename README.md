@@ -9,6 +9,7 @@ Cargo dependency; OPSuccinct supplies the exporter, on-chain verifier and bridge
 | [Bridge protocol and costs](docs/bridge.md) | Blob-committed rollup design, deposit and withdrawal trees, proof statement, cost model, optimizations and prototype measurements |
 | [Solidity verifier](contracts/ziren-shrink-verifier/) | Shrink proof verification, encoding, deployment and its `IZKMVerifier` adapter |
 | [Metis proof verifier](contracts/metis-proof-verifier/) | Range verifier for Metis `L1Settlement`, backed by Ziren |
+| [Metis DA guest](guest/da/) | Ziren guest proving a Batch's blobs decode to its Manifest's records, with its KZG evaluations |
 | [Reproduction](docs/development.md) | Generate a Ziren proof, export, build and verify on a local EVM |
 
 The Solidity backend verifies `CompactShrink<Keccak256Suite>` proofs.

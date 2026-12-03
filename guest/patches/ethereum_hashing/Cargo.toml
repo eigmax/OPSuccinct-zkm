@@ -1,0 +1,16 @@
+[package]
+name = "ethereum_hashing"
+version = "0.8.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "ethereum_hashing 0.8.0 with the sha2 backend on every target, for the Ziren zkVM"
+publish = false
+
+[dependencies]
+sha2 = "0.10"
+
+[features]
+default = ["zero_hash_cache", "ring"]
+# Accepted for compatibility; `ring` does not build for the zkVM and is never used.
+ring = []
+zero_hash_cache = []

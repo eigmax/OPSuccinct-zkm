@@ -1,5 +1,6 @@
 [workspace]
-members = ["crates/ziren-shrink-export"]
+members = ["crates/ziren-shrink-export", "crates/metis-da", "crates/metis-host"]
+exclude = ["guest"]
 resolver = "2"
 
 [workspace.package]
@@ -12,6 +13,9 @@ repository = "https://github.com/ProjectZKM/OPSuccinct"
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc", "rc"] }
 serde_json = "1"
 anyhow = "1"
+# Metis protocol crates (DA/ZK specification V2.0.6).
+metis-da-blob = { git = "https://github.com/metisl2/metis", rev = "157a98c4243431f350adee215e8da4361754029c" }
+metis-protocol = { git = "https://github.com/metisl2/metis", rev = "157a98c4243431f350adee215e8da4361754029c" }
 zkm-pcs = { git = "https://github.com/ProjectZKM/Ziren.git", branch = "feat/keccak-terminal-evm" }
 zkm-prover = { git = "https://github.com/ProjectZKM/Ziren.git", branch = "feat/keccak-terminal-evm" }
 zkm-core-machine = { git = "https://github.com/ProjectZKM/Ziren.git", branch = "feat/keccak-terminal-evm" }

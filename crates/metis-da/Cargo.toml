@@ -1,0 +1,21 @@
+[package]
+name = "metis-da"
+description = "Inputs, public values and verification of the Metis DA guest"
+version = { workspace = true }
+edition = "2024"
+license = { workspace = true }
+repository = { workspace = true }
+
+[dependencies]
+metis-da-blob = { workspace = true }
+metis-protocol = { workspace = true }
+alloy-primitives = { version = "1", default-features = false }
+alloy-sol-types = { version = "1", default-features = false }
+serde = { workspace = true }
+anyhow = { workspace = true }
+ark-bls12-381 = { version = "0.6", default-features = false, features = ["scalar_field"] }
+ark-ff = { version = "0.6", default-features = false }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+
