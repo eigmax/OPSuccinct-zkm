@@ -1,6 +1,6 @@
 # Metis OP Succinct output oracle
 
-`MetisOPSuccinctL2OutputOracle` gives Metis SCC batches proof-only finality.
+`MetisZkmL2OutputOracle` gives Metis SCC batches proof-only finality.
 It is modeled on OP Succinct's
 [`OPSuccinctL2OutputOracle`](https://github.com/succinctlabs/op-succinct/blob/19c6d2d6b122a31c2a9aaedbb3dad76372bb7433/contracts/src/validity/OPSuccinctL2OutputOracle.sol)
 and built against the current Metis contracts
@@ -9,7 +9,7 @@ and built against the current Metis contracts
 The Metis proposer still appends state batches to `MVM_StateCommitmentChain`
 without a proof. A prover then calls `proposeL2Output`, which:
 
-1. requires an approved proposer, or anyone once `fallbackTimeout` passes
+1. requires an approved prover, or anyone once `fallbackTimeout` passes
    without a proposal;
 2. reads the canonical header hashes of batches `latestBatchIndex + 1` through
    `_endBatchIndex` straight from the SCC's storage container, so the caller
@@ -29,11 +29,12 @@ the messenger.
 
 | OP Succinct | This oracle |
 | --- | --- |
-| `aggregationVkey` in `OpSuccinctConfig`, global `verifier` (`ISP1Verifier`, SP1 gateway) | Same: `aggregationVkey` in `OpSuccinctConfig`, global `verifier` (`IZKMVerifier`, `ZKMVerifierGateway`), `updateVerifier` |
+| `aggregationVkey` in `OpSuccinctConfig`, global `verifier` (`ISP1Verifier`, SP1 gateway) | `aggregationVkey` in `MetisZkmConfig`, global `verifier` (`IZKMVerifier`, `ZKMVerifierGateway`), `updateVerifier` |
 | Caller supplies `_outputRoot`, `_l2BlockNumber` | Caller supplies `_endBatchIndex`; header hashes come from the SCC |
 | `l2Outputs` array | `provenBatches[batchIndex]` = SCC header hash |
 | Optimistic mode, dispute game factory | None: elapsed time never finalizes a batch |
-| `historicBlockHashes`, `checkpointBlockHash`, `approvedProposers`, `fallbackTimeout` | Same |
+| `historicBlockHashes`, `checkpointBlockHash`, `fallbackTimeout` | Same |
+| `approvedProposers` | `approvedProvers` |
 
 ## Public values
 

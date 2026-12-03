@@ -6,7 +6,7 @@ import {MetisAggregationOutputs} from "./lib/Types.sol";
 import {IChainStorageContainer, IMVMStateCommitmentChain} from "./metis/IMVMStateCommitmentChain.sol";
 import {Lib_OVMCodec} from "./metis/Lib_OVMCodec.sol";
 
-/// @title MetisOPSuccinctL2OutputOracle
+/// @title MetisZkmL2OutputOracle
 /// @notice Proof-only finality for Metis SCC batches, modeled on OP Succinct's
 ///         `OPSuccinctL2OutputOracle`. The Metis proposer still appends state
 ///         batches to `MVM_StateCommitmentChain`; this contract marks a
@@ -17,9 +17,9 @@ import {Lib_OVMCodec} from "./metis/Lib_OVMCodec.sol";
 ///      time never finalizes a batch. Proofs are checked as in OP Succinct:
 ///      `verifier` is a Ziren `IZKMVerifier`, normally the `ZKMVerifierGateway`
 ///      of `zkm-contracts`, called with the configuration's `aggregationVkey`.
-contract MetisOPSuccinctL2OutputOracle {
+contract MetisZkmL2OutputOracle {
     /// @notice Configuration parameters for OP Succinct verification.
-    struct OpSuccinctConfig {
+    struct MetisZkmConfig {
         /// @notice Ziren program key of the aggregation guest.
         bytes32 aggregationVkey;
         /// @notice Commitment to the range program key the aggregation guest accepts.
@@ -31,7 +31,7 @@ contract MetisOPSuccinctL2OutputOracle {
     /// @notice Parameters to construct the oracle.
     struct InitParams {
         address owner;
-        address proposer;
+        address prover;
         IMVMStateCommitmentChain scc;
         uint256 l2ChainId;
         /// @notice A legacy batch already final under the fraud-window rules.
@@ -39,14 +39,14 @@ contract MetisOPSuccinctL2OutputOracle {
         uint256 fallbackTimeout;
         /// @notice Ziren verifier, normally the `ZKMVerifierGateway`.
         address verifier;
-        OpSuccinctConfig genesisConfig;
+        MetisZkmConfig genesisConfig;
     }
 
     /// @notice Most batches one proof may finalize, keeping the oracle's
     ///         reads and writes well inside the transaction gas cap.
     uint256 public constant MAX_BATCHES_PER_PROOF = 64;
 
-    bytes32 public constant GENESIS_CONFIG_NAME = keccak256("opsuccinct_genesis");
+    bytes32 public constant GENESIS_CONFIG_NAME = keccak256("metiszkm_genesis");
 
     string public constant version = "v1.0.0";
 
@@ -60,8 +60,8 @@ contract MetisOPSuccinctL2OutputOracle {
     /// @notice Ziren verifier every proof is checked by, normally the
     ///         `ZKMVerifierGateway`, which routes on the proof's 4-byte selector.
     address public verifier;
-    mapping(address => bool) public approvedProposers;
-    mapping(bytes32 => OpSuccinctConfig) public opSuccinctConfigs;
+    mapping(address => bool) public approvedProvers;
+    mapping(bytes32 => MetisZkmConfig) public metisZkmConfigs;
     /// @notice A trusted mapping of L1 block numbers to block hashes.
     mapping(uint256 => bytes32) public historicBlockHashes;
     /// @notice SCC header hash of every proven batch, by batch index.
@@ -76,16 +76,16 @@ contract MetisOPSuccinctL2OutputOracle {
         bytes32 indexed configName,
         address proverAddress
     );
-    event OpSuccinctConfigUpdated(
+    event MetisZkmConfigUpdated(
         bytes32 indexed configName, bytes32 aggregationVkey, bytes32 rangeVkeyCommitment, bytes32 rollupConfigHash
     );
     event VerifierUpdated(address indexed oldVerifier, address indexed newVerifier);
-    event OpSuccinctConfigDeleted(bytes32 indexed configName);
-    event ProposerUpdated(address indexed proposer, bool added);
+    event MetisZkmConfigDeleted(bytes32 indexed configName);
+    event ProverUpdated(address indexed prover, bool added);
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
 
     error NotOwner();
-    error NotApprovedProposer();
+    error NotApprovedProver();
     error InvalidConfig();
     error ConfigExists();
     error L1BlockHashNotAvailable();
@@ -126,9 +126,9 @@ contract MetisOPSuccinctL2OutputOracle {
         owner = _params.owner;
         emit OwnershipTransferred(address(0), _params.owner);
         _setVerifier(_params.verifier);
-        approvedProposers[_params.proposer] = true;
-        emit ProposerUpdated(_params.proposer, true);
-        _addOpSuccinctConfig(GENESIS_CONFIG_NAME, _params.genesisConfig);
+        approvedProvers[_params.prover] = true;
+        emit ProverUpdated(_params.prover, true);
+        _addMetisZkmConfig(GENESIS_CONFIG_NAME, _params.genesisConfig);
     }
 
     /// @notice Proves SCC batches `latestBatchIndex + 1` through `_endBatchIndex`.
@@ -145,11 +145,11 @@ contract MetisOPSuccinctL2OutputOracle {
         address _proverAddress
     ) external {
         if (
-            !approvedProposers[msg.sender] && !approvedProposers[address(0)]
+            !approvedProvers[msg.sender] && !approvedProvers[address(0)]
                 && block.timestamp - lastProposalTimestamp <= fallbackTimeout
-        ) revert NotApprovedProposer();
+        ) revert NotApprovedProver();
 
-        OpSuccinctConfig memory config = opSuccinctConfigs[_configName];
+        MetisZkmConfig memory config = metisZkmConfigs[_configName];
         if (config.aggregationVkey == bytes32(0)) revert InvalidConfig();
 
         bytes32 l1BlockHash = historicBlockHashes[_l1BlockNumber];
@@ -206,13 +206,13 @@ contract MetisOPSuccinctL2OutputOracle {
         return _batchHeaderHash != bytes32(0) && provenBatches[_batchIndex] == _batchHeaderHash;
     }
 
-    function addOpSuccinctConfig(bytes32 _configName, OpSuccinctConfig memory _config) external onlyOwner {
-        _addOpSuccinctConfig(_configName, _config);
+    function addMetisZkmConfig(bytes32 _configName, MetisZkmConfig memory _config) external onlyOwner {
+        _addMetisZkmConfig(_configName, _config);
     }
 
-    function deleteOpSuccinctConfig(bytes32 _configName) external onlyOwner {
-        delete opSuccinctConfigs[_configName];
-        emit OpSuccinctConfigDeleted(_configName);
+    function deleteMetisZkmConfig(bytes32 _configName) external onlyOwner {
+        delete metisZkmConfigs[_configName];
+        emit MetisZkmConfigDeleted(_configName);
     }
 
     /// @notice Replaces the Ziren verifier, for example to move to a new gateway.
@@ -220,14 +220,14 @@ contract MetisOPSuccinctL2OutputOracle {
         _setVerifier(_verifier);
     }
 
-    function addProposer(address _proposer) external onlyOwner {
-        approvedProposers[_proposer] = true;
-        emit ProposerUpdated(_proposer, true);
+    function addProver(address _prover) external onlyOwner {
+        approvedProvers[_prover] = true;
+        emit ProverUpdated(_prover, true);
     }
 
-    function removeProposer(address _proposer) external onlyOwner {
-        approvedProposers[_proposer] = false;
-        emit ProposerUpdated(_proposer, false);
+    function removeProver(address _prover) external onlyOwner {
+        approvedProvers[_prover] = false;
+        emit ProverUpdated(_prover, false);
     }
 
     function transferOwnership(address _owner) external onlyOwner {
@@ -235,14 +235,14 @@ contract MetisOPSuccinctL2OutputOracle {
         owner = _owner;
     }
 
-    function _addOpSuccinctConfig(bytes32 _configName, OpSuccinctConfig memory _config) internal {
+    function _addMetisZkmConfig(bytes32 _configName, MetisZkmConfig memory _config) internal {
         if (
             _configName == bytes32(0) || _config.aggregationVkey == bytes32(0)
                 || _config.rangeVkeyCommitment == bytes32(0) || _config.rollupConfigHash == bytes32(0)
         ) revert InvalidConfig();
-        if (opSuccinctConfigs[_configName].aggregationVkey != bytes32(0)) revert ConfigExists();
-        opSuccinctConfigs[_configName] = _config;
-        emit OpSuccinctConfigUpdated(
+        if (metisZkmConfigs[_configName].aggregationVkey != bytes32(0)) revert ConfigExists();
+        metisZkmConfigs[_configName] = _config;
+        emit MetisZkmConfigUpdated(
             _configName, _config.aggregationVkey, _config.rangeVkeyCommitment, _config.rollupConfigHash
         );
     }

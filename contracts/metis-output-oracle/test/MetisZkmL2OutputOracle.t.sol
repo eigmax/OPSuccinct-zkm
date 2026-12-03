@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.30;
 
-import {MetisOPSuccinctL2OutputOracle as Oracle} from "../src/MetisOPSuccinctL2OutputOracle.sol";
+import {MetisZkmL2OutputOracle as Oracle} from "../src/MetisZkmL2OutputOracle.sol";
 import {IMVMStateCommitmentChain} from "../src/metis/IMVMStateCommitmentChain.sol";
 import {Lib_OVMCodec} from "../src/metis/Lib_OVMCodec.sol";
 import {MetisSCCHarness} from "./MetisSCCHarness.sol";
@@ -44,7 +44,7 @@ contract MockVerifier is IZKMVerifierWithHash {
     }
 }
 
-contract MetisOPSuccinctL2OutputOracleTest {
+contract MetisZkmL2OutputOracleTest {
     Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
 
     uint256 constant CHAIN_ID = 1088;
@@ -58,7 +58,7 @@ contract MetisOPSuccinctL2OutputOracleTest {
     address constant OWNER = address(0xA11CE);
     /// Selector 0x01020304 (the mock's VERIFIER_HASH prefix), then the proof.
     bytes constant PACKET = hex"0102030405";
-    bytes32 constant NAME = keccak256("opsuccinct_genesis");
+    bytes32 constant NAME = keccak256("metiszkm_genesis");
 
     MetisSCCHarness scc;
     MockVerifier verifier;
@@ -121,13 +121,13 @@ contract MetisOPSuccinctL2OutputOracleTest {
     {
         return Oracle.InitParams({
             owner: OWNER,
-            proposer: address(this),
+            prover: address(this),
             scc: IMVMStateCommitmentChain(address(_scc)),
             l2ChainId: CHAIN_ID,
             startingBatchHeader: _start,
             fallbackTimeout: 1 days,
             verifier: address(verifier),
-            genesisConfig: Oracle.OpSuccinctConfig(AGG_VKEY, RANGE_VKEY, ROLLUP_CONFIG)
+            genesisConfig: Oracle.MetisZkmConfig(AGG_VKEY, RANGE_VKEY, ROLLUP_CONFIG)
         });
     }
 
@@ -287,11 +287,11 @@ contract MetisOPSuccinctL2OutputOracleTest {
         oracle.checkpointBlockHash(block.number + 1);
     }
 
-    function testProposerPermissionAndFallbackTimeout() public {
+    function testProverPermissionAndFallbackTimeout() public {
         appendBatches(1);
         expectRange(0, 1);
         vm.prank(address(0xCAFE));
-        vm.expectRevert(abi.encodeWithSelector(Oracle.NotApprovedProposer.selector));
+        vm.expectRevert(abi.encodeWithSelector(Oracle.NotApprovedProver.selector));
         propose(1);
         vm.warp(block.timestamp + 1 days + 1);
         vm.prank(address(0xCAFE));
@@ -335,25 +335,25 @@ contract MetisOPSuccinctL2OutputOracleTest {
     }
 
     function testOnlyOwnerAdministers() public {
-        Oracle.OpSuccinctConfig memory config = Oracle.OpSuccinctConfig(AGG_VKEY, RANGE_VKEY, ROLLUP_CONFIG);
+        Oracle.MetisZkmConfig memory config = Oracle.MetisZkmConfig(AGG_VKEY, RANGE_VKEY, ROLLUP_CONFIG);
         vm.expectRevert(abi.encodeWithSelector(Oracle.NotOwner.selector));
-        oracle.addOpSuccinctConfig(keccak256("v2"), config);
+        oracle.addMetisZkmConfig(keccak256("v2"), config);
         vm.expectRevert(abi.encodeWithSelector(Oracle.NotOwner.selector));
-        oracle.addProposer(address(0xCAFE));
+        oracle.addProver(address(0xCAFE));
         vm.expectRevert(abi.encodeWithSelector(Oracle.NotOwner.selector));
         oracle.updateVerifier(address(verifier));
 
         vm.prank(OWNER);
         vm.expectRevert(abi.encodeWithSelector(Oracle.ConfigExists.selector));
-        oracle.addOpSuccinctConfig(NAME, config);
+        oracle.addMetisZkmConfig(NAME, config);
         vm.prank(OWNER);
         vm.expectRevert(abi.encodeWithSelector(Oracle.InvalidConfig.selector));
-        oracle.addOpSuccinctConfig(keccak256("v2"), Oracle.OpSuccinctConfig(bytes32(0), RANGE_VKEY, ROLLUP_CONFIG));
+        oracle.addMetisZkmConfig(keccak256("v2"), Oracle.MetisZkmConfig(bytes32(0), RANGE_VKEY, ROLLUP_CONFIG));
         vm.prank(OWNER);
         vm.expectRevert(abi.encodeWithSelector(Oracle.InvalidVerifier.selector));
         oracle.updateVerifier(address(0x1234));
         vm.prank(OWNER);
-        oracle.deleteOpSuccinctConfig(NAME);
+        oracle.deleteMetisZkmConfig(NAME);
 
         appendBatches(1);
         expectRange(0, 1);
