@@ -4,9 +4,9 @@ pragma solidity ^0.8.30;
 // Copies of the Metis settlement types (metis `contracts/contracts/l1/SettlementRange.sol`).
 // `L1Settlement.acceptRange` passes `SettlementPublicValues` to its range
 // verifier, and the aggregation guest must commit exactly `abi.encode` of it.
-// `SettlementPublicValues` adds `rollupConfigHash` and `rangeVkeyCommitment`,
-// which Metis `L1Settlement` does not have yet: it must declare the same struct
-// and fill both fields for the encodings to match.
+// `SettlementPublicValues` adds `rollupConfigHash`, `rangeVkeyCommitment` and
+// `daVkeyCommitment`, which Metis `L1Settlement` does not have yet: it must
+// declare the same struct and pass them through for the encodings to match.
 //
 // `L1Settlement` checks every field against its own state before calling the
 // verifier; the proof attests what it cannot check: that replaying the Batches
@@ -85,6 +85,8 @@ struct SettlementPublicValues {
     bytes32 rollupConfigHash;
     /// @dev Range program key commitment the aggregation guest verified every range proof against.
     bytes32 rangeVkeyCommitment;
+    /// @dev DA program key commitment the aggregation guest verified every DA proof against.
+    bytes32 daVkeyCommitment;
     /// @dev Starting state; must equal `L1Settlement.currentAnchor()`, the last
     ///      Accepted post-state, so settlement extends the accepted chain only.
     StateAnchor parent;

@@ -44,6 +44,8 @@ contract MetisZkmProofVerifierTest {
     bytes32 constant AGG_VKEY = keccak256("aggregation vkey");
     bytes32 constant RANGE_A = keccak256("range vkey commitment A");
     bytes32 constant RANGE_B = keccak256("range vkey commitment B");
+    bytes32 constant DA_A = keccak256("da vkey commitment A");
+    bytes32 constant DA_B = keccak256("da vkey commitment B");
     bytes32 constant ROLLUP = keccak256("rollup config");
     bytes32 constant GENESIS = keccak256("metiszkm_genesis");
     bytes32 constant UPGRADE = keccak256("upgrade");
@@ -79,6 +81,7 @@ contract MetisZkmProofVerifierTest {
             historyCheckpointID: keccak256("checkpoint"),
             rollupConfigHash: ROLLUP,
             rangeVkeyCommitment: rangeVkeyCommitment,
+            daVkeyCommitment: DA_A,
             parent: anchor(100),
             post: anchor(130)
         });
@@ -89,27 +92,29 @@ contract MetisZkmProofVerifierTest {
         return sha256(abi.encode(v));
     }
 
-    function config(bytes32 aggregationVkey, bytes32 rangeVkeyCommitment, bytes32 rollupConfigHash)
-        internal
-        pure
-        returns (MetisZkmProofVerifier.MetisZkmConfig memory)
-    {
+    function config(
+        bytes32 aggregationVkey,
+        bytes32 rangeVkeyCommitment,
+        bytes32 daVkeyCommitment,
+        bytes32 rollupConfigHash
+    ) internal pure returns (MetisZkmProofVerifier.MetisZkmConfig memory) {
         return MetisZkmProofVerifier.MetisZkmConfig({
             aggregationVkey: aggregationVkey,
             rangeVkeyCommitment: rangeVkeyCommitment,
+            daVkeyCommitment: daVkeyCommitment,
             rollupConfigHash: rollupConfigHash
         });
     }
 
     function setUp() public {
         mock = new MockZkmVerifier();
-        verifier = new MetisZkmProofVerifier(OWNER, address(mock), config(AGG_VKEY, RANGE_A, ROLLUP));
+        verifier = new MetisZkmProofVerifier(OWNER, address(mock), config(AGG_VKEY, RANGE_A, DA_A, ROLLUP));
         mock.expect(AGG_VKEY, ZK_PROOF, digest(values(RANGE_A)));
     }
 
     function testInterfaceSignature() public pure {
         bytes32 signature = keccak256(
-            "verify(bytes32,(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,"
+            "verify(bytes32,(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,"
             "(uint64,bytes32,bytes32,uint64,bytes32,bytes32,(bool,bytes32,bytes32,uint64)),"
             "(uint64,bytes32,bytes32,uint64,bytes32,bytes32,(bool,bytes32,bytes32,uint64))),bytes)"
         );
@@ -118,9 +123,13 @@ contract MetisZkmProofVerifierTest {
 
     function testGenesisConfig() public view {
         require(verifier.GENESIS_CONFIG_NAME() == GENESIS, "genesis name");
-        (bytes32 aggregationVkey, bytes32 rangeVkeyCommitment, bytes32 rollupConfigHash) =
+        (bytes32 aggregationVkey, bytes32 rangeVkeyCommitment, bytes32 daVkeyCommitment, bytes32 rollupConfigHash) =
             verifier.metisZkmConfigs(GENESIS);
-        require(aggregationVkey == AGG_VKEY && rangeVkeyCommitment == RANGE_A && rollupConfigHash == ROLLUP, "genesis");
+        require(
+            aggregationVkey == AGG_VKEY && rangeVkeyCommitment == RANGE_A && daVkeyCommitment == DA_A
+                && rollupConfigHash == ROLLUP,
+            "genesis"
+        );
         require(verifier.verify(GENESIS, values(RANGE_A), ZK_PROOF), "valid proof rejected");
     }
 
@@ -130,6 +139,12 @@ contract MetisZkmProofVerifierTest {
         // A valid proof whose guest used range key B, while the config names A.
         mock.expect(AGG_VKEY, ZK_PROOF, digest(values(RANGE_B)));
         require(!verifier.verify(GENESIS, values(RANGE_B), ZK_PROOF), "other range key accepted");
+
+        // A valid proof whose guest used DA key B, while the config names A.
+        SettlementPublicValues memory otherDa = values(RANGE_A);
+        otherDa.daVkeyCommitment = DA_B;
+        mock.expect(AGG_VKEY, ZK_PROOF, digest(otherDa));
+        require(!verifier.verify(GENESIS, otherDa, ZK_PROOF), "other DA key accepted");
 
         // A valid proof for another rollup config.
         SettlementPublicValues memory otherChain = values(RANGE_A);
@@ -141,7 +156,7 @@ contract MetisZkmProofVerifierTest {
     function testOwnerAddsAndDeletesConfigs() public {
         bytes32 newVkey = keccak256("aggregation vkey 2");
         vm.prank(OWNER);
-        verifier.addMetisZkmConfig(UPGRADE, ROLLUP, newVkey, RANGE_B);
+        verifier.addMetisZkmConfig(UPGRADE, ROLLUP, newVkey, RANGE_B, DA_A);
         mock.expect(newVkey, ZK_PROOF, digest(values(RANGE_B)));
         require(verifier.verify(UPGRADE, values(RANGE_B), ZK_PROOF), "added config rejected");
         // The genesis config still uses the old aggregation key.
@@ -153,13 +168,16 @@ contract MetisZkmProofVerifierTest {
 
         vm.prank(OWNER);
         vm.expectRevert(abi.encodeWithSelector(MetisZkmProofVerifier.ConfigAlreadyExists.selector));
-        verifier.addMetisZkmConfig(GENESIS, ROLLUP, newVkey, RANGE_B);
+        verifier.addMetisZkmConfig(GENESIS, ROLLUP, newVkey, RANGE_B, DA_A);
         vm.prank(OWNER);
         vm.expectRevert(abi.encodeWithSelector(MetisZkmProofVerifier.EmptyConfigName.selector));
-        verifier.addMetisZkmConfig(bytes32(0), ROLLUP, newVkey, RANGE_B);
+        verifier.addMetisZkmConfig(bytes32(0), ROLLUP, newVkey, RANGE_B, DA_A);
         vm.prank(OWNER);
         vm.expectRevert(abi.encodeWithSelector(MetisZkmProofVerifier.InvalidMetisZkmConfig.selector));
-        verifier.addMetisZkmConfig(UPGRADE, ROLLUP, newVkey, bytes32(0));
+        verifier.addMetisZkmConfig(UPGRADE, ROLLUP, newVkey, bytes32(0), DA_A);
+        vm.prank(OWNER);
+        vm.expectRevert(abi.encodeWithSelector(MetisZkmProofVerifier.InvalidMetisZkmConfig.selector));
+        verifier.addMetisZkmConfig(UPGRADE, ROLLUP, newVkey, RANGE_B, bytes32(0));
     }
 
     function testReturnsFalseOnRejection() public {
@@ -187,7 +205,7 @@ contract MetisZkmProofVerifierTest {
         vm.expectRevert(abi.encodeWithSelector(MetisZkmProofVerifier.NotOwner.selector));
         verifier.updateVerifier(address(mock));
         vm.expectRevert(abi.encodeWithSelector(MetisZkmProofVerifier.NotOwner.selector));
-        verifier.addMetisZkmConfig(UPGRADE, ROLLUP, AGG_VKEY, RANGE_B);
+        verifier.addMetisZkmConfig(UPGRADE, ROLLUP, AGG_VKEY, RANGE_B, DA_A);
         vm.expectRevert(abi.encodeWithSelector(MetisZkmProofVerifier.NotOwner.selector));
         verifier.deleteMetisZkmConfig(GENESIS);
         vm.expectRevert(abi.encodeWithSelector(MetisZkmProofVerifier.NotOwner.selector));
@@ -207,12 +225,14 @@ contract MetisZkmProofVerifierTest {
 
     function testConstructorRejectsInvalidConfiguration() public {
         vm.expectRevert(abi.encodeWithSelector(MetisZkmProofVerifier.InvalidVerifier.selector));
-        new MetisZkmProofVerifier(OWNER, address(0x1234), config(AGG_VKEY, RANGE_A, ROLLUP));
+        new MetisZkmProofVerifier(OWNER, address(0x1234), config(AGG_VKEY, RANGE_A, DA_A, ROLLUP));
         vm.expectRevert(abi.encodeWithSelector(MetisZkmProofVerifier.InvalidMetisZkmConfig.selector));
-        new MetisZkmProofVerifier(OWNER, address(mock), config(bytes32(0), RANGE_A, ROLLUP));
+        new MetisZkmProofVerifier(OWNER, address(mock), config(bytes32(0), RANGE_A, DA_A, ROLLUP));
         vm.expectRevert(abi.encodeWithSelector(MetisZkmProofVerifier.InvalidMetisZkmConfig.selector));
-        new MetisZkmProofVerifier(OWNER, address(mock), config(AGG_VKEY, bytes32(0), ROLLUP));
+        new MetisZkmProofVerifier(OWNER, address(mock), config(AGG_VKEY, bytes32(0), DA_A, ROLLUP));
         vm.expectRevert(abi.encodeWithSelector(MetisZkmProofVerifier.InvalidMetisZkmConfig.selector));
-        new MetisZkmProofVerifier(OWNER, address(mock), config(AGG_VKEY, RANGE_A, bytes32(0)));
+        new MetisZkmProofVerifier(OWNER, address(mock), config(AGG_VKEY, RANGE_A, DA_A, bytes32(0)));
+        vm.expectRevert(abi.encodeWithSelector(MetisZkmProofVerifier.InvalidMetisZkmConfig.selector));
+        new MetisZkmProofVerifier(OWNER, address(mock), config(AGG_VKEY, RANGE_A, bytes32(0), ROLLUP));
     }
 }

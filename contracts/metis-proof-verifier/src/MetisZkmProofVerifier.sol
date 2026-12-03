@@ -13,11 +13,11 @@ import {SettlementPublicValues} from "./SettlementTypes.sol";
 ///         adds only what it lacks: verifying the Ziren proof of the
 ///         aggregation guest under a named configuration.
 /// @dev Configurations are managed as in OP Succinct's `OPSuccinctL2OutputOracle`:
-///      the owner adds named `MetisZkmConfig`s (aggregation key, range key
-///      commitment, rollup config hash), a genesis one is set at construction,
-///      and the prover names the configuration its proof was made under.
-///      `publicValues.rangeVkeyCommitment` and `publicValues.rollupConfigHash`
-///      must equal the configuration's, the guest commits exactly
+///      the owner adds named `MetisZkmConfig`s (aggregation key, range and DA
+///      key commitments, rollup config hash), a genesis one is set at
+///      construction, and the prover names the configuration its proof was made
+///      under. `publicValues.rangeVkeyCommitment`, `publicValues.daVkeyCommitment`
+///      and `publicValues.rollupConfigHash` must equal the configuration's, the guest commits exactly
 ///      `abi.encode(publicValues)`, and the proof must be of
 ///      `aggregationVkey`. `verifier` is a Ziren `IZKMVerifier`, normally the
 ///      `ZKMVerifierGateway` of zkm-contracts, which routes on the proof's
@@ -31,6 +31,9 @@ contract MetisZkmProofVerifier is IProofVerifier {
         /// @notice The commitment to the range guest key the aggregation guest
         ///         verified every range proof against.
         bytes32 rangeVkeyCommitment;
+        /// @notice The commitment to the DA guest key the aggregation guest
+        ///         verified every DA proof against.
+        bytes32 daVkeyCommitment;
         /// @notice The hash of the Metis rollup config the guests replayed under.
         bytes32 rollupConfigHash;
     }
@@ -48,7 +51,11 @@ contract MetisZkmProofVerifier is IProofVerifier {
     event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
     event VerifierUpdated(address indexed oldVerifier, address indexed newVerifier);
     event MetisZkmConfigUpdated(
-        bytes32 indexed configName, bytes32 aggregationVkey, bytes32 rangeVkeyCommitment, bytes32 rollupConfigHash
+        bytes32 indexed configName,
+        bytes32 aggregationVkey,
+        bytes32 rangeVkeyCommitment,
+        bytes32 daVkeyCommitment,
+        bytes32 rollupConfigHash
     );
     event MetisZkmConfigDeleted(bytes32 indexed configName);
 
@@ -84,6 +91,7 @@ contract MetisZkmProofVerifier is IProofVerifier {
         if (!isValidMetisZkmConfig(config)) return false;
         if (
             publicValues.rangeVkeyCommitment != config.rangeVkeyCommitment
+                || publicValues.daVkeyCommitment != config.daVkeyCommitment
                 || publicValues.rollupConfigHash != config.rollupConfigHash
         ) return false;
         try IZKMVerifier(verifier).verifyProof(config.aggregationVkey, abi.encode(publicValues), proof) {
@@ -96,7 +104,7 @@ contract MetisZkmProofVerifier is IProofVerifier {
     /// @notice Validates that an MetisZkmConfig has all non-zero parameters.
     function isValidMetisZkmConfig(MetisZkmConfig memory config) public pure returns (bool) {
         return config.aggregationVkey != bytes32(0) && config.rangeVkeyCommitment != bytes32(0)
-            && config.rollupConfigHash != bytes32(0);
+            && config.daVkeyCommitment != bytes32(0) && config.rollupConfigHash != bytes32(0);
     }
 
     /// @notice Creates an OP Succinct configuration; an existing name cannot be overwritten.
@@ -104,13 +112,15 @@ contract MetisZkmProofVerifier is IProofVerifier {
         bytes32 configName,
         bytes32 rollupConfigHash,
         bytes32 aggregationVkey,
-        bytes32 rangeVkeyCommitment
+        bytes32 rangeVkeyCommitment,
+        bytes32 daVkeyCommitment
     ) external onlyOwner {
         _addMetisZkmConfig(
             configName,
             MetisZkmConfig({
                 aggregationVkey: aggregationVkey,
                 rangeVkeyCommitment: rangeVkeyCommitment,
+                daVkeyCommitment: daVkeyCommitment,
                 rollupConfigHash: rollupConfigHash
             })
         );
@@ -145,7 +155,11 @@ contract MetisZkmProofVerifier is IProofVerifier {
         if (!isValidMetisZkmConfig(config)) revert InvalidMetisZkmConfig();
         metisZkmConfigs[configName] = config;
         emit MetisZkmConfigUpdated(
-            configName, config.aggregationVkey, config.rangeVkeyCommitment, config.rollupConfigHash
+            configName,
+            config.aggregationVkey,
+            config.rangeVkeyCommitment,
+            config.daVkeyCommitment,
+            config.rollupConfigHash
         );
     }
 }

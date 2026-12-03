@@ -18,7 +18,7 @@ part and nothing else:
 | Publication coverage of every blob; KZG openings via `0x0A` | `L1Settlement` |
 | History checkpoint registered | `L1Settlement` + `HistoryRegistry` |
 | Atomic Accepted record and cursor | `L1Settlement` |
-| **Named configuration exists; its range key commitment and rollup config hash match the public values** | **`MetisZkmProofVerifier`** |
+| **Named configuration exists; its range and DA key commitments and rollup config hash match the public values** | **`MetisZkmProofVerifier`** |
 | **Ziren proof of the configuration's aggregation key over the exact public values** | **`MetisZkmProofVerifier`** |
 
 `verify(configName, publicValues, proof)` calls
@@ -50,8 +50,8 @@ function verify(bytes32 configName, SettlementPublicValues calldata publicValues
 Metis must adopt it: `L1Settlement.acceptRange` takes `configName` from the
 prover and calls `rangeVerifier.verify(configName, v, proof)` instead of
 `rangeVerifier.verify(abi.encode(v), proof)`. `SettlementPublicValues` gains
-`rollupConfigHash` and `rangeVkeyCommitment` (`src/SettlementTypes.sol`), which
-the prover fills.
+`rollupConfigHash`, `rangeVkeyCommitment` and `daVkeyCommitment`
+(`src/SettlementTypes.sol`), which the prover fills.
 
 ## Configurations
 
@@ -62,6 +62,7 @@ Configurations are managed as `opSuccinctConfigs` in OP Succinct's
 struct MetisZkmConfig {
     bytes32 aggregationVkey;      // Ziren key of the aggregation guest
     bytes32 rangeVkeyCommitment;  // range guest key the aggregation guest verified range proofs against
+    bytes32 daVkeyCommitment;     // DA guest key the aggregation guest verified DA proofs against
     bytes32 rollupConfigHash;     // Metis rollup config the guests replayed under
 }
 mapping(bytes32 => MetisZkmConfig) public metisZkmConfigs;
@@ -72,11 +73,11 @@ bytes32 public constant GENESIS_CONFIG_NAME = keccak256("metiszkm_genesis");
 | --- | --- | --- |
 | Genesis config | Set in `initialize` | Set in the constructor |
 | Storage | `opSuccinctConfigs`, genesis name `keccak256("opsuccinct_genesis")` | `metisZkmConfigs`, genesis name `keccak256("metiszkm_genesis")` |
-| Add | `addOpSuccinctConfig(name, rollupConfigHash, aggregationVkey, rangeVkeyCommitment)`; name non-zero, not already present, all fields non-zero | `addMetisZkmConfig`, same arguments and rules |
+| Add | `addOpSuccinctConfig(name, rollupConfigHash, aggregationVkey, rangeVkeyCommitment)`; name non-zero, not already present, all fields non-zero | `addMetisZkmConfig(name, rollupConfigHash, aggregationVkey, rangeVkeyCommitment, daVkeyCommitment)`, same rules; op-succinct has no DA program |
 | Delete | `deleteOpSuccinctConfig(name)` | `deleteMetisZkmConfig(name)` |
 | Valid | `isValidOpSuccinctConfig`: all fields non-zero | `isValidMetisZkmConfig`, same rule |
 | Events | `OpSuccinctConfigUpdated`, `OpSuccinctConfigDeleted` | `MetisZkmConfigUpdated`, `MetisZkmConfigDeleted` |
-| Use | Oracle writes the config's `rangeVkeyCommitment` and `rollupConfigHash` into `AggregationOutputs` and verifies against `aggregationVkey` | `publicValues` must carry the config's `rangeVkeyCommitment` and `rollupConfigHash`; the proof is verified against `aggregationVkey` |
+| Use | Oracle writes the config's `rangeVkeyCommitment` and `rollupConfigHash` into `AggregationOutputs` and verifies against `aggregationVkey` | `publicValues` must carry the config's `rangeVkeyCommitment`, `daVkeyCommitment` and `rollupConfigHash`; the proof is verified against `aggregationVkey` |
 | Rejection | Reverts | Returns false; `L1Settlement` reverts `InvalidRange()` |
 
 A guest upgrade adds a configuration under a new name; provers switch to it,
@@ -97,7 +98,7 @@ Prover ──acceptRange(manifests[], lengths[][], openings[][], v, configName, 
            L1Settlement checks permission, anchors, coverage, KZG, checkpoint
            └─► MetisZkmProofVerifier.verify(configName, v, proof)
                  config = metisZkmConfigs[configName]; checks it is valid and that
-                 v.rangeVkeyCommitment, v.rollupConfigHash equal the config's
+                 v.rangeVkeyCommitment, v.daVkeyCommitment, v.rollupConfigHash equal the config's
                  └─► ZKMVerifierGateway.verifyProof(config.aggregationVkey, abi.encode(v), proof)
                        └─► v2.1.0 Groth16/PLONK verifier or ZirenShrinkZKMVerifier
 ```
@@ -145,7 +146,7 @@ The tests build a `SettlementPublicValues`, check the interface selector and the
 genesis configuration, accept a proof through a mock `IZKMVerifierWithHash`,
 called directly and through a real `ZKMVerifierGateway` (unknown and frozen
 routes are refused), and return false for tampered public values or proof. They
-also cover configurations: an unknown name, another range key commitment or
-another rollup config hash is refused; an added configuration verifies against
+also cover configurations: an unknown name, another range or DA key commitment
+or another rollup config hash is refused; an added configuration verifies against
 its own aggregation key and stops verifying once deleted; existing, empty or
 incomplete configurations cannot be added; only the owner manages them.
