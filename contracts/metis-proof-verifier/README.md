@@ -13,8 +13,8 @@ part and nothing else:
 | Check | Where |
 | --- | --- |
 | Prover permission (`authorizedProvers`) | `L1Settlement` |
-| Parent anchor equals the current Accepted state; `startHeight == latestAcceptedHeight + 1` | `L1Settlement` |
-| Manifest, BatchID, profiles, heights, execution and Outbox bounds | `L1Settlement` |
+| Parent anchor equals the current Accepted state; the first Batch starts at `latestAcceptedHeight + 1`, each next Batch at the previous end + 1 with matching block IDs | `L1Settlement` |
+| Manifests, folded BatchID / replay / openings digests, profiles, heights, execution and Outbox bounds | `L1Settlement` |
 | Publication coverage of every blob; KZG openings via `0x0A` | `L1Settlement` |
 | History checkpoint registered | `L1Settlement` + `HistoryRegistry` |
 | Atomic Accepted record and cursor | `L1Settlement` |
@@ -93,7 +93,7 @@ Only `L1Settlement` calls `verify`; provers and users never call it directly. Li
 | [`L1Settlement.acceptRange`](https://github.com/metisl2/metis/blob/157a98c4243431f350adee215e8da4361754029c/contracts/contracts/l1/L1Settlement.sol#L281) | Constructor argument `verifier` of the `L1Settlement` implementation, stored as immutable `rangeVerifier` ([`L1Settlement.sol:124-142`](https://github.com/metisl2/metis/blob/157a98c4243431f350adee215e8da4361754029c/contracts/contracts/l1/L1Settlement.sol#L124-L142)) | Today `rangeVerifier.verify(abi.encode(v), proof)`, to become `rangeVerifier.verify(configName, v, proof)` ([`L1Settlement.sol:321`](https://github.com/metisl2/metis/blob/157a98c4243431f350adee215e8da4361754029c/contracts/contracts/l1/L1Settlement.sol#L321)) | Reverts `InvalidRange()`; no Accepted record |
 
 ```text
-Prover ──acceptRange(manifest, lengths, openings, v, configName, proof)──► L1Settlement (proxy)
+Prover ──acceptRange(manifests[], lengths[][], openings[][], v, configName, proof)──► L1Settlement (proxy)
            L1Settlement checks permission, anchors, coverage, KZG, checkpoint
            └─► MetisZkmProofVerifier.verify(configName, v, proof)
                  config = metisZkmConfigs[configName]; checks it is valid and that
