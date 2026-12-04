@@ -12,12 +12,14 @@ pragma solidity ^0.8.30;
 // verifier; the proof attests what it cannot check: that replaying the Batches
 // from `parent` yields `post`.
 //
-// One settlement covers k >= 1 contiguous Batches (metis branch
-// `feat/multi-batch-settlement`). `batch`, `replay` and `openings` are left folds
+// One settlement covers 1 to 16 contiguous Batches of one source profile (metis
+// branch `feat/multi-batch-settlement`). `batch` and `replay` are left folds
 // over the Batches: d_1 = x_1, d_j = keccak256(abi.encode(keccak256(tag), d_{j-1}, x_j)),
-// with tags "METIS_BATCHES_V1", "METIS_REPLAYS_V1" and "METIS_OPENING_SETS_V1"
-// (`chainDigest`; Rust `metis_da_blob::settlement::chain_digest`). For one Batch
-// they are that Batch's own values.
+// with tags "METIS_BATCHES_V1" and "METIS_REPLAYS_V1" (`chainDigest`; Rust
+// `metis_da_blob::settlement::chain_digest`). For one Batch they are that
+// Batch's own values. `L1Settlement` does not open blobs: the BatchID commits
+// to every versioned hash, and the DA guest checks each blob's KZG commitment
+// and opening against it.
 
 /// @dev Execution Outbox commitment (L2-to-L1 messages, such as withdrawals).
 ///      When absent, the identity, root and count are zero.
@@ -73,11 +75,6 @@ struct SettlementPublicValues {
     ///      Batch's block records, started from (instance, start and end heights,
     ///      parent block ID). The guests replay exactly these records in this order.
     bytes32 replay;
-    /// @dev Fold of each Batch's `keccak256(abi.encode(keccak256("METIS_OPENINGS_V1"), positions))`
-    ///      over one KZG opening (versioned hash, z, y) per blob, which `L1Settlement`
-    ///      verifies through the `0x0A` precompile. The guest evaluates each blob
-    ///      at z and checks y, binding the data it read to the published blobs.
-    bytes32 openings;
     /// @dev Finalized Beacon checkpoint registered in `HistoryRegistry`; every
     ///      L1 history fact the guest uses is proved against it.
     bytes32 historyCheckpointID;

@@ -8,11 +8,10 @@ repository = { workspace = true }
 publish = false
 
 [dependencies]
-metis-da = { path = "../metis-da" }
-metis-range = { path = "../metis-range", features = ["archive"] }
-# Prints the guest's stdout and stderr, which the executor logs.
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+metis-da = { path = "../metis-da", features = ["prove"] }
+metis-da-blob = { workspace = true }
 metis-aggregation = { path = "../metis-aggregation" }
+metis-range = { path = "../metis-range", features = ["archive"] }
 alloy-primitives = { version = "1", default-features = false }
 alloy-sol-types = { version = "1", default-features = false }
 anyhow = { workspace = true }
@@ -20,3 +19,5 @@ bincode = "1.3.3"
 serde_json = { workspace = true }
 zkm-core-executor = { workspace = true }
 zkm-pcs = { workspace = true }
+# Prints the guest's stdout and stderr, which the executor logs.
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

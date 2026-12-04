@@ -8,7 +8,7 @@ import {SettlementPublicValues} from "./SettlementTypes.sol";
 /// @title MetisZkmProofVerifier
 /// @notice Ziren proof verification for Metis `L1Settlement`, as its
 ///         `IProofVerifier`. Every settlement check (prover permission, parent
-///         anchor, height continuity, DA coverage, KZG openings, history
+///         anchor, height continuity, DA coverage, history
 ///         checkpoint, Accepted record) stays in `L1Settlement`; this contract
 ///         adds only what it lacks: verifying the Ziren proof of the
 ///         aggregation guest under a named configuration.

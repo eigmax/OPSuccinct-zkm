@@ -1004,9 +1004,23 @@ checksum = "a3c196a77437e7cc2fb515ce413a6401291578b5afc8ecb29a3c7ab957f05941"
 dependencies = [
  "ff 0.12.1",
  "group 0.12.1",
- "pairing",
+ "pairing 0.22.0",
  "rand_core 0.6.4",
  "subtle",
+]
+
+[[package]]
+name = "bls12_381"
+version = "0.8.0"
+source = "git+https://github.com/ziren-patches/bls12_381?branch=patch-0.8.0#1bee78db02337751d5334437c1bb3fe244e283d7"
+dependencies = [
+ "cfg-if",
+ "ff 0.13.1",
+ "group 0.13.0",
+ "pairing 0.23.0",
+ "rand_core 0.6.4",
+ "subtle",
+ "zkm-lib",
 ]
 
 [[package]]
@@ -2557,7 +2571,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a575df5f985fe1cd5b2b05664ff6accfc46559032b954529fd225a2168d27b0f"
 dependencies = [
  "bitvec",
- "bls12_381",
+ "bls12_381 0.7.1",
  "ff 0.12.1",
  "group 0.12.1",
  "rand_core 0.6.4",
@@ -2632,6 +2646,19 @@ name = "konst_macro_rules"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4933f3f57a8e9d9da04db23fb153356ecaf00cbd14aee46279c33dc80925c37"
+
+[[package]]
+name = "kzg-rs"
+version = "0.2.7"
+source = "git+https://github.com/ziren-patches/kzg-rs?branch=patch-0.2.7#35725e54518a1b56ec908d12e77f3fc9891f643d"
+dependencies = [
+ "bls12_381 0.8.0",
+ "ff 0.13.1",
+ "hex",
+ "serde_arrays",
+ "sha2 0.10.9",
+ "spin 0.9.9",
+]
 
 [[package]]
 name = "lazy_static"
@@ -2776,10 +2803,15 @@ dependencies = [
  "anyhow",
  "ark-bls12-381",
  "ark-ff 0.6.0",
+ "bls12_381 0.8.0",
+ "c-kzg",
+ "kzg-rs",
+ "metis-da",
  "metis-da-blob",
  "metis-protocol",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -2839,6 +2871,7 @@ dependencies = [
  "bincode",
  "metis-aggregation",
  "metis-da",
+ "metis-da-blob",
  "metis-range",
  "serde_json",
  "tracing-subscriber",
@@ -3481,6 +3514,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "135590d8bdba2b31346f9cd1fb2a912329f5135e832a4f422942eb6ead8b6b3b"
 dependencies = [
  "group 0.12.1",
+]
+
+[[package]]
+name = "pairing"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81fec4625e73cf41ef4bb6846cafa6d44736525f442ba45e407c4a000a13996f"
+dependencies = [
+ "group 0.13.0",
 ]
 
 [[package]]
@@ -4549,6 +4591,15 @@ checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
 dependencies = [
  "serde_core",
  "serde_derive",
+]
+
+[[package]]
+name = "serde_arrays"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "94a16b99c5ea4fe3daccd14853ad260ec00ea043b2708d1fd1da3106dcd8d9df"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -5661,7 +5712,7 @@ dependencies = [
  "zkm-core-executor",
  "zkm-core-machine",
  "zkm-pcs",
- "zkm-primitives",
+ "zkm-primitives 2.0.0",
  "zkm-prover",
  "zkm-recursion-core",
 ]
@@ -5676,7 +5727,7 @@ dependencies = [
  "ark-std 0.4.0",
  "bitvec",
  "blake2",
- "bls12_381",
+ "bls12_381 0.7.1",
  "byteorder",
  "cfg-if",
  "group 0.12.1",
@@ -5729,7 +5780,7 @@ dependencies = [
  "zkm-core-jit",
  "zkm-curves",
  "zkm-pcs",
- "zkm-primitives",
+ "zkm-primitives 2.0.0",
 ]
 
 [[package]]
@@ -5792,7 +5843,7 @@ dependencies = [
  "zkm-curves",
  "zkm-derive",
  "zkm-pcs",
- "zkm-primitives",
+ "zkm-primitives 2.0.0",
 ]
 
 [[package]]
@@ -5816,7 +5867,7 @@ dependencies = [
  "tracing",
  "typenum",
  "zkm-poly",
- "zkm-primitives",
+ "zkm-primitives 2.0.0",
 ]
 
 [[package]]
@@ -5827,6 +5878,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 1.0.109",
+]
+
+[[package]]
+name = "zkm-lib"
+version = "2.1.0"
+source = "git+https://github.com/ProjectZKM/Ziren.git#359a26fc688d89acb5523b42a33e9e14e5dedf26"
+dependencies = [
+ "bincode",
+ "cfg-if",
+ "serde",
+ "sha2 0.10.9",
+ "zkm-primitives 2.1.0",
 ]
 
 [[package]]
@@ -5868,7 +5931,7 @@ dependencies = [
  "tracing",
  "zkm-derive",
  "zkm-poly",
- "zkm-primitives",
+ "zkm-primitives 2.0.0",
 ]
 
 [[package]]
@@ -5884,6 +5947,26 @@ dependencies = [
 name = "zkm-primitives"
 version = "2.0.0"
 source = "git+https://github.com/ProjectZKM/Ziren.git?branch=feat%2Fkeccak-terminal-evm#d1932fd9a7efd5c17d7cfae1b3e98ab63cfbd835"
+dependencies = [
+ "bincode",
+ "blake3",
+ "hex",
+ "lazy_static",
+ "num-bigint 0.5.1",
+ "p3-field",
+ "p3-koala-bear",
+ "p3-monty-31",
+ "p3-poseidon2",
+ "p3-symmetric",
+ "serde",
+ "sha2 0.10.9",
+ "tracing",
+]
+
+[[package]]
+name = "zkm-primitives"
+version = "2.1.0"
+source = "git+https://github.com/ProjectZKM/Ziren.git#359a26fc688d89acb5523b42a33e9e14e5dedf26"
 dependencies = [
  "bincode",
  "blake3",
@@ -5932,7 +6015,7 @@ dependencies = [
  "zkm-core-executor",
  "zkm-core-machine",
  "zkm-pcs",
- "zkm-primitives",
+ "zkm-primitives 2.0.0",
  "zkm-recursion-circuit",
  "zkm-recursion-compiler",
  "zkm-recursion-core",
@@ -5964,7 +6047,7 @@ dependencies = [
  "zkm-core-machine",
  "zkm-derive",
  "zkm-pcs",
- "zkm-primitives",
+ "zkm-primitives 2.0.0",
  "zkm-recursion-compiler",
  "zkm-recursion-core",
 ]
@@ -5985,7 +6068,7 @@ dependencies = [
  "vec_map",
  "zkm-core-machine",
  "zkm-pcs",
- "zkm-primitives",
+ "zkm-primitives 2.0.0",
  "zkm-recursion-core",
  "zkm-recursion-derive",
 ]
@@ -6026,7 +6109,7 @@ dependencies = [
  "zkm-core-machine",
  "zkm-derive",
  "zkm-pcs",
- "zkm-primitives",
+ "zkm-primitives 2.0.0",
 ]
 
 [[package]]

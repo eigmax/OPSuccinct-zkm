@@ -53,14 +53,13 @@ checks that they join up, and commits the `SettlementPublicValues` that
 | Field | Value |
 | --- | --- |
 | `network`, `instance`, `profile` | Shared by all sub-proofs |
-| `batch`, `replay`, `openings` | Fold over the Batches of their BatchIDs, replay commitments and opening digests: `d_1 = x_1`, `d_j = keccak256(abi.encode(keccak256(tag), d_{j-1}, x_j))`; for one Batch, its own values |
+| `batch`, `replay` | Fold over the Batches of their BatchIDs and replay commitments: `d_1 = x_1`, `d_j = keccak256(abi.encode(keccak256(tag), d_{j-1}, x_j))`; for one Batch, its own values |
 | `historyCheckpointID` | From the input (placeholder) |
 | `rollupConfigHash` | Shared by the range proofs |
 | `rangeVkeyCommitment`, `daVkeyCommitment` | The two key digests, eight words big-endian |
 | `parent`, `post` | First range proof's parent, last one's post-state |
 
-The fold tags are `METIS_BATCHES_V1`, `METIS_REPLAYS_V1` and
-`METIS_OPENING_SETS_V1`, as in Metis
+The fold tags are `METIS_BATCHES_V1` and `METIS_REPLAYS_V1`, as in Metis
 [`feat/multi-batch-settlement`](https://github.com/felicityin/metis/tree/feat/multi-batch-settlement).
 The contract recomputes the same folds from the Manifests.
 
@@ -97,9 +96,12 @@ In the Ziren executor, without recursive verification:
 | Batches x range proofs per Batch | Sub-proofs | Cycles |
 | --- | --- | --- |
 | 1 x 1 | 2 | 0.37M |
-| 2 x 4 | 10 | 1.86M |
-| 10 x 4 | 50 | 9.26M |
-| 60 x 2 | 180 | 32.9M |
+| 2 x 4 | 10 | 1.85M |
+| 10 x 4 | 50 | 9.25M |
+| 16 x 4 | 80 | 14.8M |
+| 16 x 11 | 192 | 35.9M |
+
+16 is the most Batches one Metis settlement accepts (`MAX_SETTLEMENT_BATCHES`).
 
 Each sub-proof costs about 0.18M cycles (10 x 4 split):
 

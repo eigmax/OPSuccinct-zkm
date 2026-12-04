@@ -1,9 +1,9 @@
 //! Metis test vector `spec/testvectors/da/segment` (metis 157a98c): one record
-//! in one Zstd segment in one blob, with the openings Metis's Go publisher computed.
+//! in one Zstd segment in one blob, with the challenge and evaluation Metis's
+//! Go publisher computed. KZG commitments and proofs come from `c-kzg`.
 use alloy_primitives::B256;
 use alloy_sol_types::SolValue;
-use metis_da::{DaInput, DaPublicValues, Manifest, verify};
-use metis_da_blob::settlement::{OpeningPosition, opening_digest};
+use metis_da::{DaInput, DaPublicValues, Manifest, kzg_witness, verify};
 
 struct Vector {
     manifest: Manifest,
@@ -28,11 +28,20 @@ fn vector() -> Vector {
 }
 
 fn input(v: &Vector) -> DaInput {
+    with_instance(v, v.settlement.0)
+}
+
+/// The vector's input under another settlement instance, with the KZG proofs
+/// for that instance's challenges.
+fn with_instance(v: &Vector, instance: [u8; 32]) -> DaInput {
+    let manifest = v.manifest.abi_encode();
+    let blobs = include_bytes!("data/blob.bin").to_vec();
     DaInput {
-        manifest: v.manifest.abi_encode(),
-        settlement_instance: v.settlement.0,
+        kzg: kzg_witness(&manifest, instance, &blobs).unwrap(),
+        manifest,
+        settlement_instance: instance,
         block_id_domain: v.block_domain.0,
-        blobs: include_bytes!("data/blob.bin").to_vec(),
+        blobs,
     }
 }
 
@@ -41,12 +50,22 @@ fn public_values_match_metis_vector() {
     let v = vector();
     let public = verify(&input(&v)).unwrap();
     let m = &v.manifest;
-    let openings = opening_digest(&[OpeningPosition {
+    // The challenge and evaluation are Metis's, so a proof at them verifies.
+    let position = metis_da_blob::Position {
+        network: m.networkInstanceId.0,
+        settlement: v.settlement.0,
+        batch: v.batch.0,
         index: 0,
-        versionedHash: m.blobVersionedHashes[0],
-        z: v.point,
-        y: v.claim,
-    }]);
+    };
+    let bound = metis_da::bind(
+        &position,
+        include_bytes!("data/blob.bin"),
+        m.blobVersionedHashes[0].0,
+        usize::try_from(m.encodedLength).unwrap(),
+        &metis_da::fr::Domain::new(),
+    )
+    .unwrap();
+    assert_eq!((bound.point, bound.claim), (v.point.0, v.claim.0));
     assert_eq!(
         public,
         DaPublicValues {
@@ -62,7 +81,6 @@ fn public_values_match_metis_vector() {
             parentBlockId: m.parentBlockId,
             lastBlockId: m.lastBlockId,
             replay: m.replayCommitment,
-            openings,
         }
     );
     assert_eq!(DaPublicValues::decode(&public.encode()).unwrap(), public);
@@ -117,17 +135,43 @@ fn rejects_altered_manifest_or_context() {
         assert!(verify(&changed).is_err());
     }
 
-    // The settlement instance only changes the challenge, so it shows in the openings.
-    let other = verify(&DaInput {
-        settlement_instance: [9; 32],
-        ..input(&v)
-    })
-    .unwrap();
-    let public = verify(&input(&v)).unwrap();
+    // The settlement instance changes the challenge, so the proofs must change with it.
+    assert!(
+        verify(&DaInput {
+            settlement_instance: [9; 32],
+            ..input(&v)
+        })
+        .is_err()
+    );
+    let other = verify(&with_instance(&v, [9; 32])).unwrap();
     assert_eq!(other.instance, B256::repeat_byte(9));
-    assert_ne!(other.openings, public.openings);
 
     let mut padded = input(&v);
     padded.manifest.push(0);
     assert!(verify(&padded).is_err());
+}
+
+#[test]
+fn rejects_wrong_kzg() {
+    let v = vector();
+    // A commitment byte: no longer the versioned hash's commitment.
+    let mut changed = input(&v);
+    changed.kzg[5] ^= 1;
+    assert!(verify(&changed).is_err());
+    // A proof byte: not a point, or a proof of another value.
+    let mut changed = input(&v);
+    changed.kzg[60] ^= 1;
+    assert!(verify(&changed).is_err());
+    // The commitment as its own proof.
+    let mut changed = input(&v);
+    let commitment = changed.kzg[..48].to_vec();
+    changed.kzg[48..].copy_from_slice(&commitment);
+    assert!(verify(&changed).is_err());
+    // Missing or extra bytes.
+    let mut changed = input(&v);
+    changed.kzg.pop();
+    assert!(verify(&changed).is_err());
+    let mut changed = input(&v);
+    changed.kzg.extend_from_slice(&[0; 96]);
+    assert!(verify(&changed).is_err());
 }

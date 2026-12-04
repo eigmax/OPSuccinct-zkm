@@ -3,9 +3,9 @@
 use alloy_primitives::{B256, U256, b256, keccak256};
 use alloy_sol_types::SolValue;
 use metis_aggregation::{
-    AggregationInput, BATCHES_TAG, OPENING_SETS_TAG, OutboxCheckpoint, REPLAYS_TAG,
-    RangePublicValues, SettlementPublicValues, StateAnchor, aggregate, chain_digest,
-    history_facts_digest, replay_init, vkey_commitment,
+    AggregationInput, BATCHES_TAG, OutboxCheckpoint, REPLAYS_TAG, RangePublicValues,
+    SettlementPublicValues, StateAnchor, aggregate, chain_digest, history_facts_digest,
+    replay_init, vkey_commitment,
 };
 use metis_da::DaPublicValues;
 
@@ -47,7 +47,6 @@ fn da(start: u64, end: u64) -> DaPublicValues {
         parentBlockId: h("block", start - 1),
         lastBlockId: h("block", end),
         replay: h("replay", start),
-        openings: h("openings", start),
     }
 }
 
@@ -153,7 +152,6 @@ fn aggregates_two_batches() {
             profile: b1.profile,
             batch: chain_digest(BATCHES_TAG, &[b1.batch, b2.batch]).unwrap(),
             replay: chain_digest(REPLAYS_TAG, &[b1.replay, b2.replay]).unwrap(),
-            openings: chain_digest(OPENING_SETS_TAG, &[b1.openings, b2.openings]).unwrap(),
             historyCheckpointID: B256::repeat_byte(7),
             rollupConfigHash: h("rollup", 0),
             rangeVkeyCommitment: vkey_commitment(&RANGE_VKEY),
@@ -172,10 +170,7 @@ fn one_batch_keeps_its_own_values() {
     s.facts.truncate(2);
     let out = s.run().unwrap();
     let b1 = &s.das[0];
-    assert_eq!(
-        (out.batch, out.replay, out.openings),
-        (b1.batch, b1.replay, b1.openings)
-    );
+    assert_eq!((out.batch, out.replay), (b1.batch, b1.replay));
     assert_eq!(out.post, anchor(19));
 }
 
@@ -345,7 +340,6 @@ fn settlement_public_values_abi() {
         profile: word(3),
         batch: word(4),
         replay: word(5),
-        openings: word(6),
         historyCheckpointID: word(7),
         rollupConfigHash: word(8),
         rangeVkeyCommitment: word(9),
@@ -353,10 +347,10 @@ fn settlement_public_values_abi() {
         parent: anchor(100, 17, 7),
         post: anchor(130, 33, 9),
     };
-    assert_eq!(v.encode().len(), 960);
+    assert_eq!(v.encode().len(), 928);
     assert_eq!(
         keccak256(v.encode()),
-        b256!("dd5c5c8392f766bf5cc2bd9209b8d4e4ec745cd56b3579552833b55e22c41aef")
+        b256!("b92bf63886c17f04912e5ff4a6c396c653d474786c88952c6b178efb67ae5aa1")
     );
 }
 
@@ -374,10 +368,6 @@ fn chain_digest_vectors() {
         (
             REPLAYS_TAG,
             b256!("56ffcc711787e70fa38f1f9209aeda3b140a085b24ffecfd7fc8e4ab1adabc41"),
-        ),
-        (
-            OPENING_SETS_TAG,
-            b256!("5d07e3a52a977b974739a52f3429947a4d83044208afbdc4ac90170f0b59ac20"),
         ),
     ] {
         assert_eq!(chain_digest(tag, &[a, b]), Some(expected));

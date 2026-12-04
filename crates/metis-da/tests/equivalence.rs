@@ -7,10 +7,7 @@ use metis_da::{
     fr::{Domain, Fr},
     verify,
 };
-use metis_da_blob::{
-    BLOB_BYTES, Position,
-    settlement::{OpeningPosition, opening_digest},
-};
+use metis_da_blob::{BLOB_BYTES, Position};
 use metis_protocol::{BlockIDDomain, Hash};
 
 fn hash(v: &serde_json::Value, name: &str) -> [u8; 32] {
@@ -152,7 +149,8 @@ fn field_arithmetic_matches_ark() {
     assert_eq!(Fr::ZERO.inverse(), Fr::ZERO);
 }
 
-/// `verify` produces the openings Metis `bind_replay` produces.
+/// `verify` derives the challenges Metis `bind_replay` derives: it accepts KZG
+/// proofs made at Metis's challenges, and the evaluations there are Metis's.
 #[test]
 fn verify_equals_metis_bind_replay() {
     let v: serde_json::Value = serde_json::from_str(include_str!("data/manifest.json")).unwrap();
@@ -167,25 +165,25 @@ fn verify_equals_metis_bind_replay() {
             usize::MAX,
         )
         .unwrap();
-    let metis = opening_digest(
-        &points
-            .iter()
-            .zip(&manifest.blobVersionedHashes)
-            .enumerate()
-            .map(|(i, ((z, y), h))| OpeningPosition {
-                index: i as u32,
-                versionedHash: *h,
-                z: *z,
-                y: *y,
-            })
-            .collect::<Vec<_>>(),
-    );
+    let settings = c_kzg::ethereum_kzg_settings(0);
+    let carrier = c_kzg::Blob::from_bytes(blob).unwrap();
+    let mut kzg = settings
+        .blob_to_kzg_commitment(&carrier)
+        .unwrap()
+        .as_slice()
+        .to_vec();
+    let (proof, y) = settings
+        .compute_kzg_proof(&carrier, &c_kzg::Bytes32::new(points[0].0.0))
+        .unwrap();
+    assert_eq!(*y, points[0].1.0);
+    kzg.extend_from_slice(proof.as_slice());
     let ours = verify(&DaInput {
         manifest: manifest.abi_encode(),
         settlement_instance: hash(&v, "Settlement"),
         block_id_domain: hash(&v, "BlockDomain"),
         blobs: blob.to_vec(),
+        kzg,
     })
     .unwrap();
-    assert_eq!(ours.openings, metis);
+    assert_eq!(ours.batch, manifest.id());
 }

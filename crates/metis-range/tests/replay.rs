@@ -147,7 +147,6 @@ fn split_batch_aggregates() -> Result<()> {
         parentBlockId: whole.parent.consensusBlockID,
         lastBlockId: whole.post.consensusBlockID,
         replay: whole.accumulatorAfter,
-        openings: B256::repeat_byte(0x44),
     };
     let settlement = aggregate(
         &AggregationInput {

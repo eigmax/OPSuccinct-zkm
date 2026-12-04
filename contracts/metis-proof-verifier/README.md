@@ -14,8 +14,9 @@ part and nothing else:
 | --- | --- |
 | Prover permission (`authorizedProvers`) | `L1Settlement` |
 | Parent anchor equals the current Accepted state; the first Batch starts at `latestAcceptedHeight + 1`, each next Batch at the previous end + 1 with matching block IDs | `L1Settlement` |
-| Manifests, folded BatchID / replay / openings digests, profiles, heights, execution and Outbox bounds | `L1Settlement` |
-| Publication coverage of every blob; KZG openings via `0x0A` | `L1Settlement` |
+| Manifests, folded BatchID / replay digests, at most 16 Batches of one source profile, heights, execution and Outbox bounds | `L1Settlement` |
+| Publication coverage of every blob's versioned hash | `L1Settlement` |
+| Each blob's KZG commitment matches its versioned hash and opens to the blob the guest decoded | DA guest, inside the proof |
 | History checkpoint registered | `L1Settlement` + `HistoryRegistry` |
 | Atomic Accepted record and cursor | `L1Settlement` |
 | **Named configuration exists; its range and DA key commitments and rollup config hash match the public values** | **`MetisZkmProofVerifier`** |
@@ -94,8 +95,8 @@ Only `L1Settlement` calls `verify`; provers and users never call it directly. Li
 | [`L1Settlement.acceptRange`](https://github.com/metisl2/metis/blob/157a98c4243431f350adee215e8da4361754029c/contracts/contracts/l1/L1Settlement.sol#L281) | Constructor argument `verifier` of the `L1Settlement` implementation, stored as immutable `rangeVerifier` ([`L1Settlement.sol:124-142`](https://github.com/metisl2/metis/blob/157a98c4243431f350adee215e8da4361754029c/contracts/contracts/l1/L1Settlement.sol#L124-L142)) | Today `rangeVerifier.verify(abi.encode(v), proof)`, to become `rangeVerifier.verify(configName, v, proof)` ([`L1Settlement.sol:321`](https://github.com/metisl2/metis/blob/157a98c4243431f350adee215e8da4361754029c/contracts/contracts/l1/L1Settlement.sol#L321)) | Reverts `InvalidRange()`; no Accepted record |
 
 ```text
-Prover ──acceptRange(manifests[], lengths[][], openings[][], v, configName, proof)──► L1Settlement (proxy)
-           L1Settlement checks permission, anchors, coverage, KZG, checkpoint
+Prover ──acceptRange(manifests[], lengths[][], v, configName, proof)──► L1Settlement (proxy)
+           L1Settlement checks permission, anchors, Batch count and profile, coverage, checkpoint
            └─► MetisZkmProofVerifier.verify(configName, v, proof)
                  config = metisZkmConfigs[configName]; checks it is valid and that
                  v.rangeVkeyCommitment, v.daVkeyCommitment, v.rollupConfigHash equal the config's

@@ -5,6 +5,8 @@
 //! 2. `write(&block_id_domain: [u8; 32])`
 //! 3. `write_vec(abi.encode(BatchManifest))`
 //! 4. `write_vec(blobs)`: every blob, 131072 bytes each, in Manifest order
+//! 5. `write_vec(kzg)`: per blob, its 48-byte KZG commitment and the 48-byte
+//!    proof of its evaluation at the blob's challenge
 //!
 //! The byte vectors are read raw rather than through serde, since the blobs
 //! of a Batch can reach 16 MiB.
@@ -41,11 +43,13 @@ pub fn main() {
     let block_id_domain = zkm_zkvm::io::read::<[u8; 32]>();
     let manifest = zkm_zkvm::io::read_vec();
     let blobs = zkm_zkvm::io::read_vec();
+    let kzg = zkm_zkvm::io::read_vec();
     let input = DaInput {
         manifest,
         settlement_instance,
         block_id_domain,
         blobs,
+        kzg,
     };
     let public = verify(&input).expect("DA verification failed");
     zkm_zkvm::io::commit_slice(&public.encode());

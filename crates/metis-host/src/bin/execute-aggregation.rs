@@ -66,7 +66,6 @@ fn input(batches: u64, ranges: u64) -> AggregationInput {
             parentBlockId: h("block", start - 1),
             lastBlockId: h("block", end),
             replay: h("replay", start),
-            openings: h("openings", start),
         };
         let mut before = replay_init(da.network, start, end, da.parentBlockId);
         let bounds: Vec<u64> = (0..=ranges).map(|i| start + i * SIZE / ranges).collect();

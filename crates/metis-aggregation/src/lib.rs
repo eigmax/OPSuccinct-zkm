@@ -69,7 +69,6 @@ sol! {
         bytes32 profile;
         bytes32 batch;
         bytes32 replay;
-        bytes32 openings;
         bytes32 historyCheckpointID;
         bytes32 rollupConfigHash;
         bytes32 rangeVkeyCommitment;
@@ -149,13 +148,12 @@ pub struct AggregationInput {
 /// Fold tags of `L1Settlement.acceptRange` (metis `SettlementRange.sol`).
 pub const BATCHES_TAG: &[u8] = b"METIS_BATCHES_V1";
 pub const REPLAYS_TAG: &[u8] = b"METIS_REPLAYS_V1";
-pub const OPENING_SETS_TAG: &[u8] = b"METIS_OPENING_SETS_V1";
 
 /// Draft domain of [`history_facts_digest`], until Metis defines History Facts.
 pub const HISTORY_FACTS_TAG: &[u8] = b"OPSUCCINCT_METIS_HISTORY_FACTS_DRAFT";
 
 /// Commitment to the ordered per-Batch values of one settlement, as
-/// `L1Settlement.acceptRange` computes `batch`, `replay` and `openings`: the
+/// `L1Settlement.acceptRange` computes `batch` and `replay`: the
 /// first value itself, then `keccak256(abi.encode(keccak256(tag), previous, next))`.
 /// Same as metis `chainDigest` and `metis_da_blob::settlement::chain_digest`.
 pub fn chain_digest(tag: &[u8], values: &[B256]) -> Option<B256> {
@@ -347,7 +345,6 @@ pub fn aggregate(
         profile,
         batch: fold(BATCHES_TAG, |d| d.batch),
         replay: fold(REPLAYS_TAG, |d| d.replay),
-        openings: fold(OPENING_SETS_TAG, |d| d.openings),
         historyCheckpointID: checkpoint,
         rollupConfigHash: rollup_config_hash,
         rangeVkeyCommitment: vkey_commitment(&input.range_vkey),

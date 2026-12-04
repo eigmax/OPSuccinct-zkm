@@ -15,7 +15,19 @@ serde = { workspace = true }
 anyhow = { workspace = true }
 ark-bls12-381 = { version = "0.6", default-features = false, features = ["scalar_field"] }
 ark-ff = { version = "0.6", default-features = false }
+# KZG proof verification; Ziren's patch, which runs BLS12-381 on the zkVM precompiles.
+kzg-rs = { git = "https://github.com/ziren-patches/kzg-rs", branch = "patch-0.2.7", default-features = false }
+# The curve types kzg-rs uses; same source, so one crate.
+bls12_381 = { git = "https://github.com/ziren-patches/bls12_381", branch = "patch-0.8.0", default-features = false, features = ["groups", "pairings", "alloc"] }
+sha2 = { version = "0.10", default-features = false }
+# Commitments and proofs for the guest input (feature `prove`, host only).
+c-kzg = { version = "2", optional = true }
+
+[features]
+prove = ["dep:c-kzg"]
 
 [dev-dependencies]
+metis-da = { path = ".", features = ["prove"] }
+c-kzg = "2"
 serde_json = { workspace = true }
 

@@ -2,8 +2,8 @@
 
 One Ziren proof per Metis Batch, independent of how the Batch is split into
 range proofs (`docs/zkop/zk-metis-v5.md` §7.1). It proves that the Batch's blobs
-decode to exactly the ReplayRecords its Manifest commits to, and which KZG
-evaluations bind those blobs to their versioned hashes.
+are the blobs its Manifest's versioned hashes commit to, and that they decode to
+exactly the ReplayRecords the Manifest commits to.
 
 | Part | Where |
 | --- | --- |
@@ -23,6 +23,12 @@ evaluations bind those blobs to their versioned hashes.
 - Per blob: `z = HashToField(METIS_KZG_BINDING_V1, network, settlement instance,
   BatchID, index, versioned hash, keccak256(blob))` and `y`, the blob
   polynomial at `z` (barycentric, bit-reversed roots of unity).
+- Per blob: the KZG commitment is the one its versioned hash commits to
+  (`0x01 ‖ sha256(commitment)[1..]`; the point must be on the curve and in the
+  subgroup), and the KZG proof opens it to `y` at `z`. All openings of the
+  Batch are checked with one batched pairing check (`kzg-rs`
+  `verify_kzg_proof_batch`, Ethereum trusted setup). Since `z` depends on the
+  whole blob, a proof for other data fails.
 - The BatchStream splits into Segments that each decode exactly (NONE or Zstd,
   no dictionary, bounded window), within the 4 MiB Segment and 16 MiB Batch
   limits, with exact record counts and no trailing bytes.
@@ -31,9 +37,10 @@ evaluations bind those blobs to their versioned hashes.
   child of the previous BlockID starting at `parentBlockId`; the last BlockID is
   `lastBlockId` and the accumulator equals `replayCommitment`.
 
-The guest does not verify KZG commitments: `L1Settlement.acceptRange` runs the
-point evaluation precompile on every `(versioned hash, z, y)` and compares their
-digest with `SettlementPublicValues.openings`.
+`L1Settlement.acceptRange` does not open blobs. The BatchID commits to every
+versioned hash, and the contract checks that those hashes are exactly the blobs
+`publishDA` registered (Metis
+[`feat/multi-batch-settlement`](https://github.com/felicityin/metis/tree/feat/multi-batch-settlement)).
 
 ## Input and output
 
@@ -45,11 +52,11 @@ Read in this order (`ZKMStdin`):
 | 2 | `write(&[u8; 32])` | BlockID domain of the source profile (public) |
 | 3 | `write_vec` | `abi.encode(BatchManifest)` |
 | 4 | `write_vec` | All blobs, 131072 bytes each, in Manifest order |
+| 5 | `write_vec` | Per blob, its 48-byte KZG commitment and the 48-byte proof at its `z` |
 
 Committed: `abi.encode(DaPublicValues)` — network, settlement instance, settlement
 profile, source protocol profile, codec version, BlockID domain, BatchID, start
-and end heights, parent and last BlockIDs, replay commitment and openings
-digest. The aggregation guest ([`guest/aggregation`](../aggregation/)) checks them
+and end heights, parent and last BlockIDs, and replay commitment. The aggregation guest ([`guest/aggregation`](../aggregation/)) checks them
 against the range proofs and the adjacent Batches. The BlockID domain needs no
 separate check: the Manifest fixes `parentBlockId` and `lastBlockId`, and another
 domain derives other BlockIDs, so the chain would not end at `lastBlockId`.
@@ -62,18 +69,26 @@ Needs the `zkm` Rust toolchain and clang (for `blst`, a C dependency of
 ```sh
 guest/build.sh da
 cargo run --release -p metis-host --bin execute-da -- \
-    guest/da/target/mipsel-zkm-zkvm-elf/release/metis-da-program
+    guest/da/target/mipsel-zkm-zkvm-elf/release/metis-da-program [archive]
 ```
 
-`execute-da` runs the Metis `spec/testvectors/da/segment` vector (one record, one
-Zstd Segment, one blob) and checks the committed bytes against
-`metis_da::verify`. Native tests: `cargo test -p metis-da`.
+`execute-da` checks the committed bytes against `metis_da::verify`. Without an
+archive it runs the Metis `spec/testvectors/da/segment` vector (one record, one
+Zstd Segment, one blob), with KZG proofs from `c-kzg`. With Metis
+`spec/testvectors/settlement-capacity/history.tar.gz` it runs that archive's
+Batch (39 heights, 133 blobs, the 16 MiB maximum) with the commitments and
+proofs Metis's Go publisher computed. Native tests: `cargo test -p metis-da`;
+they also reject a changed commitment or proof, and proofs made for another
+settlement instance.
 
 Patches in this workspace (`Cargo.toml`):
 
 - `ethereum_hashing` ([`../patches/ethereum_hashing`](../patches/ethereum_hashing)):
   upstream needs `ring` on every CPU but x86_64, and `ring` does not build for
   the zkVM. The patch has the same API and always uses `sha2`.
+- KZG verification uses Ziren's patched `kzg-rs` (0.2.7) and `bls12_381`
+  (0.8.0), which run on the BLS12-381 precompiles. They pull `zkm-lib` from
+  Ziren's default branch, beside this workspace's pin; it only wraps syscalls.
 - Ziren precompile patches. `sha2` (0.10.9) and `k256` (0.13.4) apply. `bn`
   and `p256` are not in the dependency graph. The `alloy-primitives` 1.4.1
   patch cannot apply: `metis-protocol` needs `alloy-eips` 2, which needs
@@ -82,18 +97,19 @@ Patches in this workspace (`Cargo.toml`):
 
 ## Cost
 
-Metis `spec/testvectors/da/segment` (one blob, one small record), in the Ziren
-executor:
+In the Ziren executor:
 
-| | Cycles |
-| --- | --- |
-| Metis `bind_replay` unchanged, software keccak and ark-ff | 130.8M |
-| This guest | 5.17M |
+| Batch | Blobs | Cycles | Blob checks | KZG batch check | Decode and replay |
+| --- | --- | --- | --- | --- | --- |
+| Metis `spec/testvectors/da/segment` | 1 | 23.2M | 4.6M | 17.9M | 0.67M |
+| Metis `settlement-capacity` | 133 | 4.91B | 468M | 307M | 4.14B |
 
-Breakdown of the 5.17M: blob binding 3.80M per blob (transcript, challenge,
-4096-point barycentric evaluation), roots of unity 0.59M once per Batch,
-`keccak256(blob)` 0.11M. Rough projection for a full 132-blob Batch: about 0.5G
-cycles for the blobs.
+Blob checks are the challenge, the 4096-point evaluation, `keccak256(blob)`,
+the versioned hash and point decompression, about 3.5M cycles per blob. The KZG
+check is about 18M cycles per Batch (two pairings) plus about 2.2M per blob
+(the multi-scalar multiplications). Before the KZG check moved into the guest,
+the one-blob vector cost 5.17M cycles; unchanged Metis `bind_replay` with
+software keccak and ark-ff costs 130.8M on it.
 
 What makes the difference:
 
@@ -108,5 +124,5 @@ What makes the difference:
 
 Not yet accelerated: the record accumulator (Metis `ReplayAccumulator`) hashes
 each record with the streaming `Keccak256`, which stays in software. It costs
-about 29M cycles per 128 KiB, so for a Batch with megabytes of raw records it
-becomes the largest cost.
+about 29M cycles per 128 KiB, and it is most of the 4.14B for decoding the
+maximum Batch.

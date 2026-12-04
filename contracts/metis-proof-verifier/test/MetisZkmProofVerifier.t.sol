@@ -77,7 +77,6 @@ contract MetisZkmProofVerifierTest {
             profile: keccak256("profile"),
             batch: keccak256("batch"),
             replay: keccak256("replay"),
-            openings: keccak256("openings"),
             historyCheckpointID: keccak256("checkpoint"),
             rollupConfigHash: ROLLUP,
             rangeVkeyCommitment: rangeVkeyCommitment,
@@ -114,7 +113,7 @@ contract MetisZkmProofVerifierTest {
 
     function testInterfaceSignature() public pure {
         bytes32 signature = keccak256(
-            "verify(bytes32,(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,"
+            "verify(bytes32,(bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,"
             "(uint64,bytes32,bytes32,uint64,bytes32,bytes32,(bool,bytes32,bytes32,uint64)),"
             "(uint64,bytes32,bytes32,uint64,bytes32,bytes32,(bool,bytes32,bytes32,uint64))),bytes)"
         );

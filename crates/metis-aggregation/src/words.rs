@@ -70,9 +70,9 @@ impl<'a> Words<'a> {
     }
 }
 
-/// `abi.encode(DaPublicValues)`: 13 words.
+/// `abi.encode(DaPublicValues)`: 12 words.
 pub fn decode_da(bytes: &[u8]) -> Result<DaPublicValues> {
-    let mut w = Words::new(bytes, 13)?;
+    let mut w = Words::new(bytes, 12)?;
     Ok(DaPublicValues {
         network: w.bytes32(),
         instance: w.bytes32(),
@@ -86,7 +86,6 @@ pub fn decode_da(bytes: &[u8]) -> Result<DaPublicValues> {
         parentBlockId: w.bytes32(),
         lastBlockId: w.bytes32(),
         replay: w.bytes32(),
-        openings: w.bytes32(),
     })
 }
 
