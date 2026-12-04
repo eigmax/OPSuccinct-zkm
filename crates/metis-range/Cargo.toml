@@ -1,0 +1,31 @@
+[package]
+name = "metis-range"
+description = "Inputs, replay and public values of the Metis range guest"
+version = { workspace = true }
+edition = "2024"
+license = { workspace = true }
+repository = { workspace = true }
+
+[dependencies]
+metis-aggregation = { path = "../metis-aggregation" }
+metis-execution-stf = { workspace = true }
+metis-protocol = { workspace = true }
+alloy-primitives = { version = "1", default-features = false, features = ["serde"] }
+alloy-sol-types = { version = "1", default-features = false }
+ethereum_ssz = "0.10"
+num-bigint = "0.4"
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+flate2 = { version = "1", optional = true }
+tar = { version = "0.4", default-features = false, optional = true }
+alloy-rlp = { version = "0.3", optional = true }
+
+[features]
+# Build range inputs from a Metis history archive (host side only).
+archive = ["dep:flate2", "dep:tar", "dep:alloy-rlp"]
+
+[dev-dependencies]
+metis-range = { path = ".", features = ["archive"] }
+metis-da-blob = { workspace = true }
+metis-da = { path = "../metis-da" }

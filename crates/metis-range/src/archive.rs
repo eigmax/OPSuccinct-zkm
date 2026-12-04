@@ -1,0 +1,188 @@
+//! Range inputs from a Metis history archive (`spec/testvectors/*history.tar.gz`):
+//! `manifest.json`, `authority.json`, `evidence.json`, `commitments.json`
+//! and, per height h, `h.ssz`, `h.witness.rlp`, the execution or candidate
+//! header and `h.history.json` where the height needs one.
+use crate::{HeightInput, L1Source, OutboxState, ResumeInput, RollupConfig, Start};
+use alloy_primitives::B256;
+use alloy_rlp::Header;
+use anyhow::{Context, Result};
+use metis_execution_stf::replay::RangeReplay;
+use metis_protocol::normal::{Head, ReplayRecord, WitnessSections};
+use serde_json::Value;
+use ssz::{Decode, Encode};
+use std::{collections::HashMap, io::Read, path::Path};
+
+pub struct Archive {
+    files: HashMap<String, Vec<u8>>,
+}
+
+impl Archive {
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        let mut files = HashMap::new();
+        for entry in archive.entries()? {
+            let mut entry = entry?;
+            if entry.header().entry_type().is_file() {
+                let name = entry.path()?.to_string_lossy().into_owned();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes)?;
+                files.insert(name, bytes);
+            }
+        }
+        Ok(Self { files })
+    }
+
+    pub fn read(&self, name: &str) -> Result<&[u8]> {
+        self.files
+            .get(name)
+            .map(Vec::as_slice)
+            .with_context(|| format!("missing {name}"))
+    }
+
+    fn text(&self, name: &str) -> Result<String> {
+        Ok(String::from_utf8(self.read(name)?.to_vec())?)
+    }
+
+    fn json(&self, name: &str) -> Result<Value> {
+        Ok(serde_json::from_slice(self.read(name)?)?)
+    }
+
+    /// The archive network, with no Outbox and Genesis at execution height 0.
+    pub fn config(&self) -> Result<RollupConfig> {
+        let manifest = self.json("manifest.json")?;
+        let hash =
+            |key: &str| -> Result<B256> { Ok(serde_json::from_value(manifest[key].clone())?) };
+        Ok(RollupConfig {
+            instance: hash("Instance")?,
+            chain_id: manifest["ChainID"].as_u64().context("ChainID")?,
+            execution_profile: hash("ExecutionProfileID")?,
+            upgrades: serde_json::from_value(manifest["HubUpgrades"].clone()).unwrap_or_default(),
+            execution_genesis: 0,
+            outbox: None,
+            authority: self.text("authority.json")?,
+        })
+    }
+
+    pub fn genesis_head(&self) -> Result<Head> {
+        let c = self.json("commitments.json")?;
+        let hash = |key: &str| -> Result<[u8; 32]> {
+            Ok(serde_json::from_value::<B256>(c[key].clone())?.0)
+        };
+        let initial = metis_protocol::l1::authenticate(
+            &self.json("authority.json")?,
+            &self.json("evidence.json")?,
+        )?;
+        Ok(Head {
+            h: 0,
+            e: 0,
+            time: initial.time,
+            block_id: hash("GenesisBlockID")?,
+            consensus_root: hash("ConsensusStateRoot")?,
+            execution_hash: hash("ExecutionBlockHash")?,
+            execution_root: hash("ExecutionStateRoot")?,
+        })
+    }
+
+    pub fn genesis(&self) -> Result<Start> {
+        Ok(Start::Genesis {
+            head: self.genesis_head()?.as_ssz_bytes(),
+            evidence: self.text("evidence.json")?,
+        })
+    }
+
+    /// Replay heights `1..=parent` natively from Genesis. Returns the cursor
+    /// after `parent` and the last History supplied on the way, which a
+    /// resumed range must supply again while that source is pending.
+    pub fn replay_to(&self, parent: u64) -> Result<(RangeReplay, Option<String>)> {
+        let mut replay = RangeReplay::from_genesis(
+            self.genesis_head()?,
+            serde_json::from_value(self.json("manifest.json")?)?,
+            None,
+            self.json("authority.json")?,
+            &self.json("evidence.json")?,
+        )?;
+        let mut last = None;
+        for h in 1..=parent {
+            let input = self.height(h)?;
+            let history: Option<Value> = input
+                .history
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?;
+            replay.advance(
+                &input.record,
+                &input.witness,
+                &input.header,
+                &[],
+                &[],
+                history.as_ref(),
+            )?;
+            if input.history.is_some() {
+                last = input.history;
+            }
+        }
+        Ok((replay, last))
+    }
+
+    /// Start after `parent`, whose cursor `parent_replay` holds. The L1
+    /// source and L1Origin record are opened by the witness of `parent + 1`,
+    /// which must open the `L1_ANCHOR` leaf.
+    pub fn resume(&self, parent: u64, parent_replay: &RangeReplay) -> Result<Start> {
+        let record = ReplayRecord::from_ssz_bytes(self.read(&format!("{parent}.ssz"))?)
+            .map_err(|e| anyhow::anyhow!("record SSZ: {e:?}"))?;
+        let witness = self.read(&format!("{}.witness.rlp", parent + 1))?;
+        let sections = WitnessSections::decode(witness)?;
+        // geth ExtWitness: [headers, codes, nodes, keys].
+        let execution = rlp_items(sections.execution)?;
+        let nodes = rlp_items(execution.get(2).context("missing witness nodes")?)?
+            .into_iter()
+            .map(|node| Ok(Header::decode_bytes(&mut &node[..], false)?.to_vec()))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Start::Resume(Box::new(ResumeInput {
+            parent_header: record.header.as_ssz_bytes(),
+            outbox: parent_replay.outbox().map(|c| OutboxState {
+                identity: c.identity,
+                root: c.root,
+                count: c.count,
+            }),
+            published: L1Source::from(parent_replay.published()),
+            source_frontier: sections.native_frontier.to_vec(),
+            origin_nodes: nodes,
+        })))
+    }
+
+    /// The inputs of height `h`.
+    pub fn height(&self, h: u64) -> Result<HeightInput> {
+        let record = self.read(&format!("{h}.ssz"))?.to_vec();
+        let r = ReplayRecord::from_ssz_bytes(&record)
+            .map_err(|e| anyhow::anyhow!("record SSZ: {e:?}"))?;
+        let header = match (r.header.kind, r.body.predicate) {
+            (1, _) => self.read(&format!("{h}.header.rlp"))?.to_vec(),
+            (3, 2) => self.read(&format!("{h}.candidate-header.rlp"))?.to_vec(),
+            _ => vec![],
+        };
+        Ok(HeightInput {
+            record,
+            witness: self.read(&format!("{h}.witness.rlp"))?.to_vec(),
+            header,
+            requests: vec![],
+            release_code: vec![],
+            history: self.text(&format!("{h}.history.json")).ok(),
+        })
+    }
+}
+
+/// The RLP items of the list `raw`, each with its header.
+fn rlp_items(raw: &[u8]) -> Result<Vec<&[u8]>> {
+    let mut payload = raw;
+    let mut list = Header::decode_bytes(&mut payload, true)?;
+    let mut out = vec![];
+    while !list.is_empty() {
+        let item = list;
+        let header = Header::decode(&mut list)?;
+        list = &list[header.payload_length..];
+        out.push(&item[..item.len() - list.len()]);
+    }
+    Ok(out)
+}

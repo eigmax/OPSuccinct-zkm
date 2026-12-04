@@ -9,6 +9,9 @@ publish = false
 
 [dependencies]
 metis-da = { path = "../metis-da" }
+metis-range = { path = "../metis-range", features = ["archive"] }
+# Prints the guest's stdout and stderr, which the executor logs.
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 metis-aggregation = { path = "../metis-aggregation" }
 alloy-primitives = { version = "1", default-features = false }
 alloy-sol-types = { version = "1", default-features = false }

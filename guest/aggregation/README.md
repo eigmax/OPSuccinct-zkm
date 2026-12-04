@@ -64,11 +64,11 @@ The fold tags are `METIS_BATCHES_V1`, `METIS_REPLAYS_V1` and
 [`feat/multi-batch-settlement`](https://github.com/felicityin/metis/tree/feat/multi-batch-settlement).
 The contract recomputes the same folds from the Manifests.
 
-The range guest does not exist yet. Its public values are defined here as
-`RangePublicValues`: network, instance, profile, BatchID, rollup config hash,
-start and end heights, accumulator before and after, History Facts digest,
-parent and post anchors. This is Metis `StateProofOutput` (`proof.md` §9.1)
-with the bindings that section requires.
+The range proofs come from the [range guest](../range/), whose public values
+are `RangePublicValues`: network, instance, profile, BatchID, rollup config
+hash, start and end heights, accumulator before and after, History Facts
+digest, parent and post anchors. This is Metis `StateProofOutput`
+(`proof.md` §9.1) with the bindings that section requires.
 
 ## Input
 

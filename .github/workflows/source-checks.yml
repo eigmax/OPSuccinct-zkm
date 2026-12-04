@@ -50,6 +50,8 @@ jobs:
         run: cargo test --locked -p metis-da
       - name: Aggregation checks
         run: cargo test --locked -p metis-aggregation
+      - name: Range replay of the Metis test vector
+        run: cargo test --locked -p metis-range
       - name: Host tools build
         run: cargo check --locked -p metis-host
 

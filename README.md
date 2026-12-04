@@ -10,6 +10,7 @@ Cargo dependency; OPSuccinct supplies the exporter, on-chain verifier and bridge
 | [Solidity verifier](contracts/ziren-shrink-verifier/) | Shrink proof verification, encoding, deployment and its `IZKMVerifier` adapter |
 | [Metis proof verifier](contracts/metis-proof-verifier/) | Range verifier for Metis `L1Settlement`, backed by Ziren |
 | [Metis DA guest](guest/da/) | Ziren guest proving a Batch's blobs decode to its Manifest's records, with its KZG evaluations |
+| [Metis range guest](guest/range/) | Ziren guest replaying consecutive heights of one Batch with the Metis STF, from Genesis or an accepted parent |
 | [Metis aggregation guest](guest/aggregation/) | Ziren guest joining the DA and range proofs of contiguous Batches into one settlement proof (L1 history not yet authenticated) |
 | [Reproduction](docs/development.md) | Generate a Ziren proof, export, build and verify on a local EVM |
 
