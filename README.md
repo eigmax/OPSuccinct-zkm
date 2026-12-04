@@ -12,6 +12,7 @@ Cargo dependency; OPSuccinct supplies the exporter, on-chain verifier and bridge
 | [Metis DA guest](guest/da/) | Ziren guest proving a Batch's blobs are the ones its versioned hashes commit to (KZG) and decode to its Manifest's records |
 | [Metis range guest](guest/range/) | Ziren guest replaying consecutive heights of one Batch with the Metis STF, from Genesis or an accepted parent |
 | [Metis aggregation guest](guest/aggregation/) | Ziren guest joining the DA and range proofs of contiguous Batches into one settlement proof (L1 history not yet authenticated) |
+| [Metis prover service](prover/) | Indexes L1Settlement, proves Batches with the three guests and settles them with `acceptRange` (Postgres state machine, after op-succinct's validity proposer) |
 | [Reproduction](docs/development.md) | Generate a Ziren proof, export, build and verify on a local EVM |
 
 The Solidity backend verifies `CompactShrink<Keccak256Suite>` proofs.

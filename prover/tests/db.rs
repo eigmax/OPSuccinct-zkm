@@ -1,0 +1,245 @@
+//! Database layer against a real Postgres. Runs when `TEST_DATABASE_URL` is
+//! set, e.g. `postgres://postgres:prover@127.0.0.1:55439/prover`; each test
+//! uses its own settlement address, so they can share one database.
+use alloy_primitives::{Address, B256};
+use metis_prover::db::{Commitments, Db, RequestMode, RequestStatus, RequestType};
+
+async fn db(tag: u8) -> Option<Db> {
+    let url = std::env::var("TEST_DATABASE_URL").ok()?;
+    let settlement = Address::repeat_byte(tag).create(std::process::id() as u64);
+    Some(Db::connect(&url, 31337, settlement).await.expect("connect"))
+}
+
+fn commitments(x: u8) -> Commitments {
+    Commitments {
+        da_vkey: B256::repeat_byte(x),
+        range_vkey: B256::repeat_byte(x + 1),
+        aggregation_vkey: B256::repeat_byte(x + 2),
+        rollup_config_hash: B256::repeat_byte(x + 3),
+    }
+}
+
+#[tokio::test]
+async fn chain_lock_is_exclusive() {
+    let Some(db) = db(1).await else { return };
+    db.lock().await.unwrap();
+    assert!(db.lock().await.is_err(), "a second holder took the lock");
+    db.unlock().await.unwrap();
+    db.lock().await.unwrap();
+    db.unlock().await.unwrap();
+}
+
+#[tokio::test]
+async fn request_lifecycle() {
+    let Some(db) = db(2).await else { return };
+    let c = commitments(0x10);
+    let batch = B256::repeat_byte(0xba);
+    let da = db
+        .insert_request(
+            RequestType::Da,
+            RequestMode::Mock,
+            1,
+            39,
+            &[batch],
+            None,
+            &c,
+        )
+        .await
+        .unwrap();
+    let state = db
+        .insert_request(
+            RequestType::State,
+            RequestMode::Mock,
+            1,
+            10,
+            &[batch],
+            None,
+            &c,
+        )
+        .await
+        .unwrap();
+    let agg = db
+        .insert_request(
+            RequestType::Aggregation,
+            RequestMode::Mock,
+            1,
+            39,
+            &[batch],
+            Some(B256::ZERO),
+            &c,
+        )
+        .await
+        .unwrap();
+
+    // Aggregations first, then the lowest heights.
+    assert_eq!(db.next_unrequested(&c).await.unwrap().unwrap().id, agg);
+    assert!(
+        db.transition(agg, RequestStatus::Unrequested, RequestStatus::Cancelled)
+            .await
+            .unwrap()
+    );
+    // Then the lowest heights, DA before state at the same height.
+    let next = db.next_unrequested(&c).await.unwrap().unwrap();
+    assert_eq!(next.id, da);
+
+    // Other program keys see nothing.
+    assert!(
+        db.next_unrequested(&commitments(0x20))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Proving: only one transition wins.
+    assert!(
+        db.transition(
+            da,
+            RequestStatus::Unrequested,
+            RequestStatus::WitnessGeneration
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !db.transition(
+            da,
+            RequestStatus::Unrequested,
+            RequestStatus::WitnessGeneration
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(db.in_progress().await.unwrap(), 1);
+    assert!(
+        db.transition(da, RequestStatus::WitnessGeneration, RequestStatus::Prove)
+            .await
+            .unwrap()
+    );
+    db.complete(da, b"values", None, b"proof", Some(42), 7)
+        .await
+        .unwrap();
+    let live = db.live_requests(RequestType::Da, 0, &c).await.unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].status, RequestStatus::Complete);
+    assert_eq!(live[0].public_values.as_deref(), Some(&b"values"[..]));
+    assert_eq!(live[0].batch_ids(), vec![batch]);
+
+    // Failures count per heights and Batches.
+    db.fail(state, "boom").await.unwrap();
+    assert_eq!(
+        db.failures(RequestType::State, 1, 10, &[batch])
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.failures(RequestType::State, 1, 10, &[B256::ZERO])
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        db.live_requests(RequestType::State, 0, &c)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Settled heights are cancelled; a restart cancels in-flight work.
+    let again = db
+        .insert_request(
+            RequestType::State,
+            RequestMode::Mock,
+            1,
+            10,
+            &[batch],
+            None,
+            &c,
+        )
+        .await
+        .unwrap();
+    assert!(
+        db.transition(again, RequestStatus::Unrequested, RequestStatus::Prove)
+            .await
+            .unwrap()
+    );
+    assert_eq!(db.cancel_interrupted().await.unwrap(), 1);
+    assert_eq!(db.cancel_settled(39).await.unwrap(), 1); // the completed DA proof
+    assert!(
+        db.live_requests(RequestType::Da, 0, &c)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn index_and_frontier_queries() {
+    let Some(db) = db(3).await else { return };
+    let parent = B256::repeat_byte(0x01);
+    for (id, blobs) in [(0xa1u8, 3u32), (0xa2, 1)] {
+        db.insert_batch(
+            B256::repeat_byte(id),
+            b"m",
+            1,
+            39,
+            parent,
+            B256::repeat_byte(0x02),
+            blobs,
+            5,
+        )
+        .await
+        .unwrap();
+    }
+    // Same event twice: no duplicate.
+    db.insert_batch(
+        B256::repeat_byte(0xa2),
+        b"m",
+        1,
+        39,
+        parent,
+        B256::repeat_byte(0x02),
+        1,
+        5,
+    )
+    .await
+    .unwrap();
+    let at = db.batches_at(1, parent).await.unwrap();
+    assert_eq!(at.len(), 2);
+    assert_eq!(at[0].batch_id, vec![0xa2; 32], "fewest blobs first");
+    assert!(db.batches_at(1, B256::ZERO).await.unwrap().is_empty());
+
+    let hashes = [B256::repeat_byte(7)];
+    db.insert_publication(
+        B256::repeat_byte(0xc1),
+        B256::repeat_byte(0xa2),
+        0,
+        &hashes,
+        6,
+        B256::ZERO,
+        1000,
+    )
+    .await
+    .unwrap();
+    let pubs = db.publications(B256::repeat_byte(0xa2)).await.unwrap();
+    assert_eq!(pubs.len(), 1);
+    assert_eq!(pubs[0].versioned_hashes, vec![vec![7u8; 32]]);
+
+    let registry = Address::repeat_byte(9).create(std::process::id() as u64);
+    assert!(db.latest_checkpoint(registry).await.unwrap().is_none());
+    db.insert_checkpoint(registry, B256::repeat_byte(1), 1, 32, 7)
+        .await
+        .unwrap();
+    db.insert_checkpoint(registry, B256::repeat_byte(2), 2, 64, 8)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.latest_checkpoint(registry).await.unwrap(),
+        Some(B256::repeat_byte(2))
+    );
+
+    assert_eq!(db.cursor().await.unwrap(), None);
+    db.set_cursor(100).await.unwrap();
+    db.set_cursor(120).await.unwrap();
+    assert_eq!(db.cursor().await.unwrap(), Some(120));
+}

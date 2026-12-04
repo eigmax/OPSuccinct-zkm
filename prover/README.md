@@ -1,0 +1,85 @@
+# Metis prover service
+
+Watches Metis `L1Settlement`, proves Batches with the [DA](../guest/da/),
+[range](../guest/range/) and [aggregation](../guest/aggregation/) guests and
+settles them with `acceptRange`. It follows op-succinct's validity proposer
+(`validity/`): a Postgres `requests` table is the state machine, and every
+loop iteration derives from L1 what is still missing, so a restart needs no
+in-memory state (`docs/zkop/zk-metis-v5.md` §7.6–7.8).
+
+> **Not production-ready.**
+>
+> - It needs Metis contracts from
+>   [`felicityin/metis` `feat/multi-batch-settlement`](https://github.com/felicityin/metis/tree/feat/multi-batch-settlement)
+>   (`acceptRange` without KZG openings, up to 16 Batches) and a Metis node
+>   with the replay-input RPC of `feat/replay-input-rpc`. Neither is in Metis yet.
+> - Metis's `acceptRange` hands its verifier the 8-field
+>   `SettlementPublicValues`, while the aggregation guest commits 11 fields
+>   and `MetisZkmProofVerifier` checks those. Mock mode runs against Metis's
+>   `DevelopmentProofFixtures`; real proofs need the two to be reconciled.
+> - The history checkpoint is a placeholder: the latest registered one is
+>   named, and the aggregation guest does not authenticate History Facts yet.
+> - L1 is scanned only up to the `safe` (or `finalized`) block; there is no
+>   reorg rollback.
+
+## Loop
+
+Every `LOOP_INTERVAL` seconds:
+
+1. **Index L1** (`src/l1.rs`): `BatchRegistered`, `DAPublished` and
+   `HistoryRegistry` `CheckpointRegistered`, up to `L1_BLOCK_TAG`.
+2. **Read the Accepted cursor** (`currentAnchor()`) and cancel requests it
+   has settled.
+3. **Plan the frontier**: registered Batches contiguous from the cursor
+   (`startHeight`, `parentBlockId`) whose blobs are exactly covered by
+   publications, fewest blobs first, at most `MAX_SETTLEMENT_BATCHES`.
+4. **Ask for proofs**: a DA proof per frontier Batch and state proofs of at
+   most `STATE_PROOF_HEIGHTS` heights over it.
+5. **Ask for an aggregation** once `MIN_SETTLEMENT_BATCHES` leading Batches
+   are proven (or the oldest has waited `MAX_SETTLEMENT_DELAY`), naming the
+   latest registered checkpoint.
+6. **Prove** queued requests while fewer than `MAX_CONCURRENT_PROOFS` run,
+   aggregations first. Each input is first checked natively (DA check, state
+   replay, aggregation), so a bad Batch never reaches the prover.
+7. **Settle**: the finished aggregation starting at the cursor is simulated,
+   then sent with `acceptRange`. In mock mode the pair `(abi.encode(v),
+   keccak256(abi.encode(v)))` is first pinned on `DevelopmentProofFixtures`.
+
+A request that fails `MAX_ATTEMPTS` times is not asked again. A restart
+cancels the requests that were running (not counted as failures). Every
+query filters on the program keys and rollup configuration hash, so
+upgrading a program retires the old rows.
+
+## Data sources
+
+| Data | From |
+| --- | --- |
+| Batches, publications, checkpoints, Accepted cursor | L1 execution RPC (`L1_RPC`) |
+| Blobs | Beacon API (`L1_BEACON_RPC`) `/eth/v1/beacon/blobs/{root}`; every blob's KZG commitment is recomputed and must hash to the wanted versioned hash |
+| Records, witnesses, L1 History, published and pending L1 sources, Genesis files | Metis node (`METIS_RPC`): `metis_getReplayInput`, `metis_getReplayWitness`, `metis_getReplayConfig` |
+
+A state proof of heights `s..=e` resumes after `s - 1`: the Outbox checkpoint
+there is the anchor on L1 when `s - 1` is the accepted height, otherwise the
+post-state of a native replay from the accepted height; a pending L1
+source's History is supplied again at `s`. Everything taken from the node is
+checked by the replay, natively here and again in the guest.
+
+## Run
+
+```sh
+guest/build.sh da && guest/build.sh range && guest/build.sh aggregation
+cp prover/.env.example .env   # fill in
+cargo run --release -p metis-prover --bin prover
+```
+
+`PROVER_BACKEND` is `mock` (execute only; placeholder proofs), `cpu` or
+`cuda` (Ziren SDK, in process). DA and state proofs are compressed; the
+aggregation proof is `AGGREGATION_PROOF_MODE` (`groth16` or `plonk`). All
+settings: `cargo run -p metis-prover --bin prover -- --help`.
+
+## Tests
+
+```sh
+cargo test -p metis-prover                    # unit tests
+TEST_DATABASE_URL=postgres://... cargo test -p metis-prover --test db
+```
