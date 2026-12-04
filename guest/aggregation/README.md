@@ -9,15 +9,15 @@ checks that they join up, and commits the `SettlementPublicValues` that
 > **Not production-ready.** The History Facts the range proofs consumed are
 > checked against their digests and merged, but not yet authenticated under the
 > finalized checkpoint: `historyCheckpointID` is taken from the input
-> (`authenticate_history` in `crates/metis-aggregation`). Metis has not defined
+> (`authenticate_history` in `crates/aggregation`). Metis has not defined
 > the facts' encoding, their digest or the checkpointID derivation (v5 §10
 > item 6).
 
 | Part | Where |
 | --- | --- |
-| Checks, input and public values | [`crates/metis-aggregation`](../../crates/metis-aggregation/src/lib.rs) |
+| Checks, input and public values | [`crates/aggregation`](../../crates/aggregation/src/lib.rs) |
 | Guest entrypoint | [`src/main.rs`](src/main.rs) |
-| Execution in the Ziren executor | [`crates/metis-host`](../../crates/metis-host/src/bin/execute-aggregation.rs) `execute-aggregation` |
+| Execution in the Ziren executor | [`host`](../../host/bin/execute_aggregation.rs) `execute-aggregation` |
 
 ## What it checks
 

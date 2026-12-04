@@ -7,9 +7,9 @@ exactly the ReplayRecords the Manifest commits to.
 
 | Part | Where |
 | --- | --- |
-| Checks and public values | [`crates/metis-da`](../../crates/metis-da/src/lib.rs), on Metis [`metis-da-blob`](https://github.com/metisl2/metis/tree/157a98c4243431f350adee215e8da4361754029c/crates/da-blob) `BatchManifest::bind_replay` |
+| Checks and public values | [`crates/da`](../../crates/da/src/lib.rs), on Metis [`metis-da-blob`](https://github.com/metisl2/metis/tree/157a98c4243431f350adee215e8da4361754029c/crates/da-blob) `BatchManifest::bind_replay` |
 | Guest entrypoint | [`src/main.rs`](src/main.rs) |
-| Execution in the Ziren executor | [`crates/metis-host`](../../crates/metis-host/src/bin/execute-da.rs) `execute-da` |
+| Execution in the Ziren executor | [`host`](../../host/bin/execute_da.rs) `execute-da` |
 
 ## What it checks
 
@@ -113,7 +113,7 @@ software keccak and ark-ff costs 130.8M on it.
 
 What makes the difference:
 
-- Blob evaluation is reimplemented in [`crates/metis-da`](../../crates/metis-da/src/fr.rs):
+- Blob evaluation is reimplemented in [`crates/da`](../../crates/da/src/fr.rs):
   multiplication runs on the `uint256_mulmod` precompile (the BLS12-381 scalar
   field is 255 bits); blob elements, whose high byte is zero, are used without
   reduction; roots of unity are computed once per Batch; zero values (padding)

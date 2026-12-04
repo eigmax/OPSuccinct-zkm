@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-metis-da = { path = "../../crates/metis-da" }
+metis-da = { path = "../../crates/da" }
 # Same Ziren branch as the root workspace pin (scripts/check-dependencies.py).
 zkm-zkvm = { git = "https://github.com/ProjectZKM/Ziren.git", branch = "feat/keccak-terminal-evm" }
 # `keccak256` calls the `native_keccak256` hook in src/main.rs (Ziren keccak precompile).

@@ -18,10 +18,10 @@ and the L1 source updates. It commits `RangePublicValues` for the
 
 | Part | Where |
 | --- | --- |
-| Input, replay and public values | [`crates/metis-range`](../../crates/metis-range/src/lib.rs) |
-| Inputs from a Metis history archive | [`crates/metis-range/src/archive.rs`](../../crates/metis-range/src/archive.rs) (feature `archive`) |
+| Input, replay and public values | [`crates/range`](../../crates/range/src/lib.rs) |
+| Inputs from a Metis history archive | [`crates/range/src/archive.rs`](../../crates/range/src/archive.rs) (feature `archive`) |
 | Guest entrypoint | [`src/main.rs`](src/main.rs) |
-| Execution in the Ziren executor | [`crates/metis-host`](../../crates/metis-host/src/bin/execute-range.rs) `execute-range` |
+| Execution in the Ziren executor | [`host`](../../host/bin/execute_range.rs) `execute-range` |
 
 ## Where a range starts
 
@@ -76,7 +76,7 @@ candidate header, requests, release code and optional History.
 guest/build.sh range
 cargo run --release -p metis-host --bin execute-range -- \
     guest/range/target/mipsel-zkm-zkvm-elf/release/metis-range-program \
-    crates/metis-range/tests/data/source-history.tar.gz 0 5
+    crates/range/tests/data/source-history.tar.gz 0 5
 ```
 
 `execute-range <elf> <archive> <parent> <last>` replays `parent + 1..=last`

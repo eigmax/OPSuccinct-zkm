@@ -7,7 +7,7 @@ license = { workspace = true }
 repository = { workspace = true }
 
 [dependencies]
-metis-aggregation = { path = "../metis-aggregation" }
+metis-aggregation = { path = "../aggregation" }
 metis-execution-stf = { workspace = true }
 metis-protocol = { workspace = true }
 alloy-primitives = { version = "1", default-features = false, features = ["serde"] }
@@ -28,4 +28,4 @@ archive = ["dep:flate2", "dep:tar", "dep:alloy-rlp"]
 [dev-dependencies]
 metis-range = { path = ".", features = ["archive"] }
 metis-da-blob = { workspace = true }
-metis-da = { path = "../metis-da" }
+metis-da = { path = "../da" }

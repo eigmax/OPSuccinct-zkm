@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-metis-range = { path = "../../crates/metis-range" }
+metis-range = { path = "../../crates/range" }
 # Same Ziren branch as the root workspace pin (scripts/check-dependencies.py).
 zkm-zkvm = { git = "https://github.com/ProjectZKM/Ziren.git", branch = "feat/keccak-terminal-evm" }
 alloy-sol-types = { version = "1", default-features = false }

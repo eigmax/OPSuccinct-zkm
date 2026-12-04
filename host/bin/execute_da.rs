@@ -66,13 +66,13 @@ const BLOCK_ID_DOMAIN: &str = "0x4d455449535f424c4f434b5f49440000000000000000000
 /// The Metis segment test vector, with KZG proofs at its challenges.
 fn segment_vector() -> anyhow::Result<DaInput> {
     let v: serde_json::Value =
-        serde_json::from_str(include_str!("../../../metis-da/tests/data/manifest.json"))?;
+        serde_json::from_str(include_str!("../../crates/da/tests/data/manifest.json"))?;
     let hash =
         |name: &str| -> anyhow::Result<B256> { Ok(v[name].as_str().unwrap_or_default().parse()?) };
     let manifest: Manifest = serde_json::from_value(v["Manifest"].clone())?;
     let manifest = manifest.abi_encode();
     let settlement_instance = hash("Settlement")?.0;
-    let blobs = include_bytes!("../../../metis-da/tests/data/blob.bin").to_vec();
+    let blobs = include_bytes!("../../crates/da/tests/data/blob.bin").to_vec();
     Ok(DaInput {
         kzg: kzg_witness(&manifest, settlement_instance, &blobs)?,
         manifest,

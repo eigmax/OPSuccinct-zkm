@@ -24,7 +24,7 @@ fn main() -> anyhow::Result<()> {
     });
     let archive_path: PathBuf = args
         .next()
-        .unwrap_or_else(|| "crates/metis-range/tests/data/source-history.tar.gz".into())
+        .unwrap_or_else(|| "crates/range/tests/data/source-history.tar.gz".into())
         .into();
     let parent: u64 = args.next().map_or(Ok(0), |a| a.parse())?;
     let last: u64 = args.next().map_or(Ok(5), |a| a.parse())?;

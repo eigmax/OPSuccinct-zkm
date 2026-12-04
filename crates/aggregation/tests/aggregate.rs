@@ -385,10 +385,10 @@ fn replay_init_is_metis_a0() {
     };
     use metis_protocol::{BlockIDDomain, Hash};
     let v: serde_json::Value =
-        serde_json::from_str(include_str!("../../metis-da/tests/data/manifest.json")).unwrap();
+        serde_json::from_str(include_str!("../../da/tests/data/manifest.json")).unwrap();
     let hash = |name: &str| -> B256 { v[name].as_str().unwrap().parse().unwrap() };
     let m: BatchManifest = serde_json::from_value(v["Manifest"].clone()).unwrap();
-    let blob: &[u8; BLOB_BYTES] = include_bytes!("../../metis-da/tests/data/blob.bin");
+    let blob: &[u8; BLOB_BYTES] = include_bytes!("../../da/tests/data/blob.bin");
     let position = Position {
         network: m.networkInstanceId.0,
         settlement: hash("Settlement").0,

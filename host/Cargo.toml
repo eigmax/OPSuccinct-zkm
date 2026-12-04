@@ -7,11 +7,23 @@ license = { workspace = true }
 repository = { workspace = true }
 publish = false
 
+[[bin]]
+name = "execute-da"
+path = "bin/execute_da.rs"
+
+[[bin]]
+name = "execute-range"
+path = "bin/execute_range.rs"
+
+[[bin]]
+name = "execute-aggregation"
+path = "bin/execute_aggregation.rs"
+
 [dependencies]
-metis-da = { path = "../metis-da", features = ["prove"] }
+metis-da = { path = "../crates/da", features = ["prove"] }
 metis-da-blob = { workspace = true }
-metis-aggregation = { path = "../metis-aggregation" }
-metis-range = { path = "../metis-range", features = ["archive"] }
+metis-aggregation = { path = "../crates/aggregation" }
+metis-range = { path = "../crates/range", features = ["archive"] }
 alloy-primitives = { version = "1", default-features = false }
 alloy-sol-types = { version = "1", default-features = false }
 anyhow = { workspace = true }
