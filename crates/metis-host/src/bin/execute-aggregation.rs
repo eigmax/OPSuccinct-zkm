@@ -72,9 +72,16 @@ fn input(batches: u64, ranges: u64) -> AggregationInput {
         let bounds: Vec<u64> = (0..=ranges).map(|i| start + i * SIZE / ranges).collect();
         for pair in bounds.windows(2) {
             let (s, e) = (pair[0], pair[1] - 1);
-            let after = if e == end { da.replay } else { h("accumulator", e) };
+            let after = if e == end {
+                da.replay
+            } else {
+                h("accumulator", e)
+            };
             // Each range consumes one shared and one own L1 fact.
-            let facts = vec![vec![0u8; 64], [vec![1u8], s.to_be_bytes().to_vec()].concat()];
+            let facts = vec![
+                vec![0u8; 64],
+                [vec![1u8], s.to_be_bytes().to_vec()].concat(),
+            ];
             input.ranges.push(
                 RangePublicValues {
                     network: da.network,
@@ -107,7 +114,10 @@ fn main() -> anyhow::Result<()> {
     });
     let batches = args.next().map_or(Ok(2), |a| a.parse())?;
     let ranges = args.next().map_or(Ok(4), |a| a.parse())?;
-    anyhow::ensure!(batches > 0 && (1..=30).contains(&ranges), "1 <= ranges <= 30");
+    anyhow::ensure!(
+        batches > 0 && (1..=30).contains(&ranges),
+        "1 <= ranges <= 30"
+    );
     let elf = std::fs::read(&elf_path)?;
 
     let input = input(batches, ranges);

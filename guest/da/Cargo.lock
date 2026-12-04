@@ -1954,6 +1954,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "metis-da",
+ "sha3",
  "zkm-zkvm",
 ]
 

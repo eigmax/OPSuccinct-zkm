@@ -14,6 +14,8 @@ metis-da = { path = "../../crates/metis-da" }
 zkm-zkvm = { git = "https://github.com/ProjectZKM/Ziren.git", branch = "feat/keccak-terminal-evm" }
 # `keccak256` calls the `native_keccak256` hook in src/main.rs (Ziren keccak precompile).
 alloy-primitives = { version = "1", default-features = false, features = ["native-keccak"] }
+# Software keccak for inputs the precompile cannot hash (src/main.rs).
+sha3 = { version = "0.11", default-features = false }
 
 [profile.release]
 opt-level = 3
