@@ -48,7 +48,7 @@ bytes and the verification transaction is cheaper; deployment is unchanged:
 | Deployment, all modules | 144,547,906 |
 
 The measurements above call the terminal's `verify` directly. On chain, Metis
-settlement reaches it through `MetisZkmProofVerifier`, `ZKMVerifierGateway` and
+settlement (`L1Settlement.acceptRange`) reaches it through `ZKMVerifierGateway` and
 `ZirenShrinkZKMVerifier` (`src/`). The adapter implements `IZKMVerifierWithHash` from
 [zkm-contracts](https://github.com/ProjectZKM/zkm-contracts) so that
 `ZKMVerifierGateway` can route shrink proofs next to the released Groth16 and

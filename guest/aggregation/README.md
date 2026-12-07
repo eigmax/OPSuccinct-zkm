@@ -2,9 +2,8 @@
 
 One Ziren proof per settlement (`docs/zkop/zk-metis-v5.md` §7.4). It verifies
 the DA proofs of m >= 1 contiguous Batches and the range proofs covering them,
-checks that they join up, and commits the `SettlementPublicValues` that
-[`MetisZkmProofVerifier`](../../contracts/metis-proof-verifier/) and Metis
-`L1Settlement.acceptRange` check.
+checks that they join up, and commits the `SettlementProofValues` that Metis
+`L1Settlement.acceptRange` verifies.
 
 > **Not production-ready.** The History Facts the range proofs consumed are
 > checked against their digests and merged, but not yet authenticated under the
@@ -48,7 +47,7 @@ checks that they join up, and commits the `SettlementPublicValues` that
 
 ## Output
 
-`abi.encode(SettlementPublicValues)`, as in `SettlementTypes.sol`:
+`abi.encode` of Metis `SettlementProofValues` (`SettlementRange.sol`; `SettlementPublicValues` here):
 
 | Field | Value |
 | --- | --- |

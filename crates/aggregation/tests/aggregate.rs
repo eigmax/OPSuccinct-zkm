@@ -438,8 +438,8 @@ fn a_failed_sub_proof_aborts() {
     });
 }
 
-/// The Rust struct encodes as `abi.encode` of `SettlementTypes.sol`'s
-/// `SettlementPublicValues`; the hash is of `cast abi-encode` of the same values.
+/// The Rust struct encodes as `abi.encode` of metis `SettlementProofValues`;
+/// the hash is pinned in metis `testProofPublicValuesMatchAggregationProgram`.
 #[test]
 fn settlement_public_values_abi() {
     let word = |i: u64| B256::from(U256::from(i));

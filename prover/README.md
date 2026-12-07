@@ -13,10 +13,12 @@ in-memory state (`docs/zkop/zk-metis-v5.md` §7.6–7.8).
 >   [`felicityin/metis` `feat/multi-batch-settlement`](https://github.com/felicityin/metis/tree/feat/multi-batch-settlement)
 >   (`acceptRange` without KZG openings, up to 16 Batches) and a Metis node
 >   with the replay-input RPC of `feat/replay-input-rpc`. Neither is in Metis yet.
-> - Metis's `acceptRange` hands its verifier the 8-field
->   `SettlementPublicValues`, while the aggregation guest commits 11 fields
->   and `MetisZkmProofVerifier` checks those. Mock mode runs against Metis's
->   `DevelopmentProofFixtures`; real proofs need the two to be reconciled.
+> - `acceptRange` takes the 8-field `SettlementPublicValues`; `L1Settlement`
+>   adds its own rollup config hash and range and DA key commitments
+>   (`proofPublicValues`) to get the 11 fields the aggregation guest commits,
+>   and verifies them under its `aggregationVkey`. Mock mode pins those bytes
+>   on Metis's `DevelopmentProofFixtures`; a real proof has not been run
+>   through `acceptRange` yet.
 > - The history checkpoint is a placeholder: the latest registered one is
 >   named, and the aggregation guest does not authenticate History Facts yet.
 > - L1 is scanned only up to the `safe` (or `finalized`) block; there is no

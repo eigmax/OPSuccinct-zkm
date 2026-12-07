@@ -1,7 +1,7 @@
 //! The Metis aggregation guest: joins the DA proofs of m >= 1 contiguous
 //! Batches and the range proofs covering them into one settlement proof whose
-//! public values are `abi.encode(SettlementPublicValues)`, as
-//! `MetisZkmProofVerifier` and Metis `L1Settlement.acceptRange` check them
+//! public values are `abi.encode(SettlementPublicValues)`, the bytes Metis
+//! `L1Settlement.acceptRange` verifies the proof over (`proofPublicValues`)
 //! (`docs/zkop/zk-metis-v5.md` §7.4).
 //!
 //! It checks:
@@ -38,7 +38,7 @@ mod words;
 pub use words::{decode_da, decode_range};
 
 sol! {
-    /// Same as `SettlementTypes.sol`.
+    /// Same as metis `SettlementRange.sol`.
     #[derive(Debug, PartialEq, Eq)]
     struct OutboxCheckpoint {
         bool present;
@@ -47,7 +47,7 @@ sol! {
         uint64 count;
     }
 
-    /// Same as `SettlementTypes.sol`.
+    /// Same as metis `SettlementRange.sol`.
     #[derive(Debug, PartialEq, Eq)]
     struct StateAnchor {
         uint64 consensusHeight;
@@ -60,8 +60,8 @@ sol! {
     }
 
     /// The aggregation guest's public values, committed as
-    /// `abi.encode(SettlementPublicValues)`; field for field the struct of
-    /// `contracts/metis-proof-verifier/src/SettlementTypes.sol`.
+    /// `abi.encode(SettlementPublicValues)`; field for field metis
+    /// `SettlementProofValues` (`SettlementRange.sol`).
     #[derive(Debug, PartialEq, Eq)]
     struct SettlementPublicValues {
         bytes32 network;

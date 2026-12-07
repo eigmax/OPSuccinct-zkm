@@ -40,7 +40,7 @@ impl Program {
         self.vk.hash_u32()
     }
 
-    /// The on-chain program key (BN254 hash), as `MetisZkmConfig.aggregationVkey`.
+    /// The on-chain program key (BN254 hash), as `L1Settlement.aggregationVkey`.
     pub fn vkey_bytes32(&self) -> B256 {
         self.vk.bytes32().parse().expect("bytes32 is hex")
     }

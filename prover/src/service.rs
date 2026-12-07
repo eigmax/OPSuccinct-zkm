@@ -514,10 +514,15 @@ impl Service {
             manifests.push(manifest);
         }
 
-        let values = Bytes::from(v.abi_encode());
         let proof = match &self.pinner {
-            // Mock: the development verifier accepts pinned pairs only.
+            // Mock: the development verifier accepts pinned pairs only, of the
+            // bytes the settlement passes it: `v` with its own rollup
+            // configuration and program key commitments.
             Some(pinner) => {
+                let values = IL1Settlement::new(ctx.settlement_address, &ctx.l1)
+                    .proofPublicValues(v.clone())
+                    .call()
+                    .await?;
                 let proof = Bytes::from(keccak256(&values).to_vec());
                 let verifier = IL1Settlement::new(ctx.settlement_address, &ctx.l1)
                     .rangeVerifier()

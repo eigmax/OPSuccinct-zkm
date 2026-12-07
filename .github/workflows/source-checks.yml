@@ -70,7 +70,3 @@ jobs:
         run: >-
           forge test --root contracts/ziren-shrink-verifier
           --no-match-contract 'ShrinkReferenceVerifierTest|OptimizedKernelsTest|KeccakWireReaderTest|StackedWhirTest'
-      - name: Metis proof verifier format and Foundry tests
-        run: |
-          forge fmt --check --root contracts/metis-proof-verifier
-          forge test --root contracts/metis-proof-verifier
