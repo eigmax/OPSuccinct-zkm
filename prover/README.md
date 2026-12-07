@@ -13,12 +13,15 @@ in-memory state (`docs/zkop/zk-metis-v5.md` §7.6–7.8).
 >   [`felicityin/metis` `feat/multi-batch-settlement`](https://github.com/felicityin/metis/tree/feat/multi-batch-settlement)
 >   (`acceptRange` without KZG openings, up to 16 Batches) and a Metis node
 >   with the replay-input RPC of `feat/replay-input-rpc`. Neither is in Metis yet.
-> - `acceptRange` takes the 8-field `SettlementPublicValues`; `L1Settlement`
->   adds its own rollup config hash and range and DA key commitments
+> - `acceptRange` takes a proof configuration name (`PROOF_CONFIG_NAME`) and
+>   the 8-field `SettlementPublicValues`; `L1Settlement` adds the named
+>   configuration's rollup config hash and range and DA key commitments
 >   (`proofPublicValues`) to get the 11 fields the aggregation guest commits,
->   and verifies them under its `aggregationVkey`. Mock mode pins those bytes
->   on Metis's `DevelopmentProofFixtures`; a real proof has not been run
->   through `acceptRange` yet.
+>   and verifies them under the configuration's `aggregationVkey`. With a real
+>   backend the service stops at startup if its own keys or rollup config hash
+>   differ from the configuration's. Mock mode pins those bytes on Metis's
+>   `DevelopmentProofFixtures`; a real proof has not been run through
+>   `acceptRange` yet.
 > - The history checkpoint is a placeholder: the latest registered one is
 >   named, and the aggregation guest does not authenticate History Facts yet.
 > - L1 is scanned only up to the `safe` (or `finalized`) block; there is no
@@ -44,8 +47,9 @@ Every `LOOP_INTERVAL` seconds:
    aggregations first. Each input is first checked natively (DA check, state
    replay, aggregation), so a bad Batch never reaches the prover.
 7. **Settle**: the finished aggregation starting at the cursor is simulated,
-   then sent with `acceptRange`. In mock mode the pair `(abi.encode(v),
-   keccak256(abi.encode(v)))` is first pinned on `DevelopmentProofFixtures`.
+   then sent with `acceptRange` under `PROOF_CONFIG_NAME`. In mock mode the
+   pair `(values, keccak256(values))`, `values` being `proofPublicValues` of
+   the settlement, is first pinned on `DevelopmentProofFixtures`.
 
 A request that fails `MAX_ATTEMPTS` times is not asked again. A restart
 cancels the requests that were running (not counted as failures). Every
@@ -78,6 +82,29 @@ cargo run --release -p metis-prover --bin prover
 `cuda` (Ziren SDK, in process). DA and state proofs are compressed; the
 aggregation proof is `AGGREGATION_PROOF_MODE` (`groth16` or `plonk`). All
 settings: `cargo run -p metis-prover --bin prover -- --help`.
+
+## Changing the proof configuration
+
+`L1Settlement` stores proof configurations by name; the service proves and
+settles under `PROOF_CONFIG_NAME` (default
+`keccak256("metis_genesis_proof_config")`, the one set at initialization). A
+rebuilt guest, a new Ziren version or a changed network configuration (Hub
+upgrade heights, Outbox schedule, L1 authority) gives other keys or another
+rollup config hash, and needs a new configuration:
+
+1. Start the service with the new ELFs. It logs its four values as `programs
+   set up` and, with a real backend, stops if they differ from the named
+   configuration, or if the name is not set.
+2. The settlement Owner adds them under a new name (`addProofConfig`).
+3. Start the service with `PROOF_CONFIG_NAME` set to that name, then stop the
+   old one. Requests are keyed by the program keys and rollup config hash, so
+   work done under the old ones is not reused; unsettled Batches are proven
+   again.
+4. The Owner deletes the old configuration (`deleteProofConfig`). Until then
+   proofs of the old guests still settle.
+
+Commands are in Metis `docs/guides/da-settlement.md`, "Rolling Out a Proof
+Configuration".
 
 ## Tests
 

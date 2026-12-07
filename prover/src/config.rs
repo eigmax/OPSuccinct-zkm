@@ -25,6 +25,15 @@ pub struct Config {
     /// L1Settlement (proxy) address.
     #[arg(long, env = "SETTLEMENT_ADDRESS")]
     pub settlement_address: Address,
+    /// Name of the L1Settlement proof configuration the proofs are made
+    /// under (`proofConfigs`). Default: `keccak256("metis_genesis_proof_config")`,
+    /// the one the settlement was initialized with.
+    #[arg(
+        long,
+        env = "PROOF_CONFIG_NAME",
+        default_value = "0x7b383cec87cdea6abe9be26a5b186c2e26b823b8cc0dcbf47c3b5e66480b3806"
+    )]
+    pub proof_config_name: B256,
     /// First L1 block to scan (the settlement deployment block).
     #[arg(long, env = "L1_START_BLOCK", default_value_t = 0)]
     pub l1_start_block: u64,
@@ -103,4 +112,31 @@ pub struct Config {
     /// History Facts under it (see `crates/aggregation`).
     #[arg(long, env = "HISTORY_CHECKPOINT_ID")]
     pub history_checkpoint_id: Option<B256>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::keccak256;
+
+    #[test]
+    fn default_proof_config_name_is_the_genesis_one() {
+        let config = Config::try_parse_from([
+            "prover",
+            "--l1-rpc=http://l1",
+            "--l1-beacon-rpc=http://beacon",
+            "--metis-rpc=http://metis",
+            "--database-url=postgres://db",
+            "--settlement-address=0x0000000000000000000000000000000000000001",
+            "--prover-private-key=0x01",
+            "--da-elf=da",
+            "--range-elf=range",
+            "--aggregation-elf=aggregation",
+        ])
+        .unwrap();
+        assert_eq!(
+            config.proof_config_name,
+            keccak256("metis_genesis_proof_config")
+        );
+    }
 }

@@ -66,15 +66,18 @@ sol! {
         function settlementProfile() external view returns (bytes32);
         function historyRegistry() external view returns (address);
         function rangeVerifier() external view returns (address);
-        function proofPublicValues(SettlementPublicValues calldata v) external view returns (bytes memory);
-        function aggregationVkey() external view returns (bytes32);
-        function rangeVkeyCommitment() external view returns (bytes32);
-        function daVkeyCommitment() external view returns (bytes32);
-        function rollupConfigHash() external view returns (bytes32);
+        function proofPublicValues(bytes32 configName, SettlementPublicValues calldata v) external view returns (bytes memory);
+        function proofConfigs(bytes32 configName) external view returns (
+            bytes32 aggregationVkey,
+            bytes32 rangeVkeyCommitment,
+            bytes32 daVkeyCommitment,
+            bytes32 rollupConfigHash
+        );
         function outboxDomain() external view returns (bytes32);
         function successorOutboxDomain() external view returns (bytes32);
         function outboxActivationE() external view returns (uint64);
         function acceptRange(
+            bytes32 configName,
             BatchManifest[] calldata manifests,
             uint32[][] calldata publicationLengths,
             SettlementPublicValues calldata v,

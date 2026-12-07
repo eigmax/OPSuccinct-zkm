@@ -65,7 +65,7 @@ pub struct Schedule {
 
 impl RollupConfig {
     /// The `rollupConfigHash` the range guest commits and Metis `L1Settlement`
-    /// pins (`ProofConfig.rollupConfigHash`):
+    /// stores in its proof configurations (`ProofConfig.rollupConfigHash`):
     ///
     /// `keccak256(abi.encode(keccak256(ROLLUP_CONFIG_TAG), instance, chainId,
     /// executionProfile, upgrades[0], upgrades[1], executionGenesis,

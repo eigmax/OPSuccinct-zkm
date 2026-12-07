@@ -133,16 +133,26 @@ impl Service {
             rollup_config_hash = %commitments.rollup_config_hash,
             "programs set up"
         );
-        // L1Settlement verifies a proof of its own aggregation key over its own
-        // rollup config hash and range and DA key commitments, so a proof under
-        // any other would be rejected. The development verifier of mock mode
-        // accepts pinned pairs whatever the settlement pins.
+        // L1Settlement verifies a proof of the named configuration's
+        // aggregation key over that configuration's rollup config hash and
+        // range and DA key commitments, so a proof under any other would be
+        // rejected. The development verifier of mock mode accepts pinned pairs
+        // whatever the configuration holds, as long as the name is set.
+        let stored = contract
+            .proofConfigs(config.proof_config_name)
+            .call()
+            .await?;
+        ensure!(
+            stored.aggregationVkey != B256::ZERO,
+            "the settlement has no proof configuration named {}",
+            config.proof_config_name
+        );
         if config.backend != Backend::Mock {
             let pinned = Commitments {
-                da_vkey: contract.daVkeyCommitment().call().await?,
-                range_vkey: contract.rangeVkeyCommitment().call().await?,
-                aggregation_vkey: contract.aggregationVkey().call().await?,
-                rollup_config_hash: contract.rollupConfigHash().call().await?,
+                da_vkey: stored.daVkeyCommitment,
+                range_vkey: stored.rangeVkeyCommitment,
+                aggregation_vkey: stored.aggregationVkey,
+                rollup_config_hash: stored.rollupConfigHash,
             };
             ensure!(
                 pinned.rollup_config_hash == commitments.rollup_config_hash,
@@ -547,7 +557,7 @@ impl Service {
             // configuration and program key commitments.
             Some(pinner) => {
                 let values = IL1Settlement::new(ctx.settlement_address, &ctx.l1)
-                    .proofPublicValues(v.clone())
+                    .proofPublicValues(ctx.config.proof_config_name, v.clone())
                     .call()
                     .await?;
                 let proof = Bytes::from(keccak256(&values).to_vec());
@@ -579,7 +589,7 @@ impl Service {
             )?),
         };
         let contract = IL1Settlement::new(ctx.settlement_address, &self.sender);
-        let call = contract.acceptRange(manifests, lengths, v, proof);
+        let call = contract.acceptRange(ctx.config.proof_config_name, manifests, lengths, v, proof);
         call.call().await.context("acceptRange would revert")?;
         let receipt = call.send().await?.get_receipt().await?;
         ensure!(
