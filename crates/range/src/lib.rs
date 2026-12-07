@@ -355,6 +355,16 @@ pub fn replay(input: &RangeInput) -> Result<RangeOutput> {
         }
     }
     let post = state_anchor(range.head(), range.outbox());
+    // As `L1Settlement.acceptRange` requires of a present Outbox: its domain
+    // is the configured one at the post execution height.
+    let domain = config.outbox.map(|s| match s.successor {
+        Some((activation, next)) if post.executionHeight >= activation => next,
+        _ => s.initial,
+    });
+    ensure!(
+        !post.outbox.present || domain == Some(post.outbox.identity),
+        "Outbox domain differs from the configured one"
+    );
     let facts: Vec<Vec<u8>> = facts.into_iter().collect();
     Ok(RangeOutput {
         public_values: RangePublicValues {

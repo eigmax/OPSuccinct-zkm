@@ -204,6 +204,49 @@ pub fn authenticate_history(claimed_checkpoint_id: B256, _merged_facts: &[&[u8]]
     claimed_checkpoint_id
 }
 
+/// The checks `L1Settlement.acceptRange` makes on the anchors of a settlement,
+/// apart from those against its own state: from `parent` to `post` the
+/// execution height does not go back and advances at most one per consensus
+/// height, an unchanged execution height keeps the execution state and Outbox,
+/// an absent Outbox is all zero, and a present Outbox stays present and, within
+/// one domain, neither loses messages nor changes its root without a new one.
+pub fn check_anchors(parent: &StateAnchor, post: &StateAnchor) -> Result<()> {
+    ensure!(
+        post.consensusHeight > parent.consensusHeight,
+        "consensus height does not advance"
+    );
+    ensure!(
+        post.executionHeight >= parent.executionHeight
+            && post.executionHeight - parent.executionHeight
+                <= post.consensusHeight - parent.consensusHeight,
+        "execution height goes back or outruns the consensus height"
+    );
+    ensure!(
+        post.executionHeight != parent.executionHeight
+            || (post.executionBlockHash == parent.executionBlockHash
+                && post.executionStateRoot == parent.executionStateRoot
+                && post.outbox == parent.outbox),
+        "execution state changes at an unchanged execution height"
+    );
+    let (before, after) = (&parent.outbox, &post.outbox);
+    ensure!(
+        after.present
+            || (after.identity == B256::ZERO && after.root == B256::ZERO && after.count == 0),
+        "absent Outbox is not zero"
+    );
+    if before.present {
+        ensure!(after.present, "Outbox disappears");
+        if after.identity == before.identity {
+            ensure!(after.count >= before.count, "Outbox loses messages");
+            ensure!(
+                after.count != before.count || after.root == before.root,
+                "Outbox root changes without a message"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Run every aggregation check and return the settlement public values.
 /// `verify(vkey, public_values)` must verify one proof of that program with
 /// those exact public values, and panic if there is none.
@@ -255,12 +298,16 @@ pub fn aggregate(
         "rollup config differs"
     );
 
-    // 3. Consecutive Batches.
+    // 3. Consecutive Batches of one source profile.
     for pair in das.windows(2) {
         ensure!(
             pair[0].endHeight.checked_add(1) == Some(pair[1].startHeight)
                 && pair[0].lastBlockId == pair[1].parentBlockId,
             "Batches are not consecutive"
+        );
+        ensure!(
+            pair[0].sourceProtocolProfile == pair[1].sourceProtocolProfile,
+            "Batches are of different source profiles"
         );
     }
 
@@ -335,7 +382,11 @@ pub fn aggregate(
     merged.dedup();
     let checkpoint = authenticate_history(input.history_checkpoint_id.into(), &merged);
 
-    // 7. Output.
+    // 7. The settled transition as a whole.
+    let (parent, post) = (&ranges[0].parent, &ranges[ranges.len() - 1].post);
+    check_anchors(parent, post)?;
+
+    // 8. Output.
     let fold = |tag, field: fn(&DaPublicValues) -> B256| {
         chain_digest(tag, &das.iter().map(field).collect::<Vec<_>>()).expect("at least one Batch")
     };
@@ -349,7 +400,7 @@ pub fn aggregate(
         rollupConfigHash: rollup_config_hash,
         rangeVkeyCommitment: vkey_commitment(&input.range_vkey),
         daVkeyCommitment: vkey_commitment(&input.da_vkey),
-        parent: ranges[0].parent.clone(),
-        post: ranges[ranges.len() - 1].post.clone(),
+        parent: parent.clone(),
+        post: post.clone(),
     })
 }

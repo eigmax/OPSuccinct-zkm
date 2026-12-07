@@ -4,8 +4,8 @@ use alloy_primitives::{B256, U256, b256, keccak256};
 use alloy_sol_types::SolValue;
 use metis_aggregation::{
     AggregationInput, BATCHES_TAG, OutboxCheckpoint, REPLAYS_TAG, RangePublicValues,
-    SettlementPublicValues, StateAnchor, aggregate, chain_digest, history_facts_digest,
-    replay_init, vkey_commitment,
+    SettlementPublicValues, StateAnchor, aggregate, chain_digest, check_anchors,
+    history_facts_digest, replay_init, vkey_commitment,
 };
 use metis_da::DaPublicValues;
 
@@ -201,6 +201,10 @@ fn rejects_broken_links() {
             Box::new(|s| s.das[1].parentBlockId = h("other", 0)),
         ),
         (
+            "other source profile",
+            Box::new(|s| s.das[1].sourceProtocolProfile = h("other", 0)),
+        ),
+        (
             "other network",
             Box::new(|s| s.das[1].network = h("other", 0)),
         ),
@@ -301,6 +305,125 @@ fn rejects_broken_links() {
     let mut input = base.input();
     input.da[0].push(0);
     assert!(aggregate(&input, |_, _| {}).is_err());
+}
+
+/// The anchor checks of `L1Settlement.acceptRange` hold for the settled
+/// transition, here from H9 to H25.
+#[test]
+fn settled_transition_checks() {
+    let (parent, post) = (anchor(9), anchor(25));
+    check_anchors(&parent, &post).unwrap();
+    let absent = OutboxCheckpoint {
+        present: false,
+        identity: B256::ZERO,
+        root: B256::ZERO,
+        count: 0,
+    };
+    type Edit = Box<dyn Fn(&mut StateAnchor, &mut StateAnchor)>;
+    let rejected: Vec<(&str, Edit)> = vec![
+        (
+            "consensus height does not advance",
+            Box::new(|parent, post| post.consensusHeight = parent.consensusHeight),
+        ),
+        (
+            "execution height goes back or outruns the consensus height",
+            Box::new(|parent, post| post.executionHeight = parent.executionHeight - 1),
+        ),
+        (
+            "execution height goes back or outruns the consensus height",
+            Box::new(|parent, post| post.executionHeight = parent.executionHeight + 17),
+        ),
+        (
+            "execution state changes at an unchanged execution height",
+            Box::new(|parent, post| {
+                post.executionHeight = parent.executionHeight;
+                post.executionBlockHash = parent.executionBlockHash;
+                post.outbox = parent.outbox.clone();
+            }),
+        ),
+        (
+            "execution state changes at an unchanged execution height",
+            Box::new(|parent, post| {
+                post.executionHeight = parent.executionHeight;
+                post.executionBlockHash = parent.executionBlockHash;
+                post.executionStateRoot = parent.executionStateRoot;
+            }),
+        ),
+        (
+            "absent Outbox is not zero",
+            Box::new(|parent, post| {
+                parent.outbox.present = false;
+                post.outbox.present = false;
+            }),
+        ),
+        (
+            "Outbox disappears",
+            Box::new(move |_, post| post.outbox = absent.clone()),
+        ),
+        (
+            "Outbox loses messages",
+            Box::new(|parent, post| post.outbox.count = parent.outbox.count - 1),
+        ),
+        (
+            "Outbox root changes without a message",
+            Box::new(|parent, post| post.outbox.count = parent.outbox.count),
+        ),
+    ];
+    for (error, edit) in rejected {
+        let (mut parent, mut post) = (parent.clone(), post.clone());
+        edit(&mut parent, &mut post);
+        assert_eq!(
+            check_anchors(&parent, &post).unwrap_err().to_string(),
+            error
+        );
+    }
+
+    type Keep = Box<dyn Fn(&mut StateAnchor, &mut StateAnchor)>;
+    let accepted: Vec<(&str, Keep)> = vec![
+        (
+            "no execution block",
+            Box::new(|parent, post| {
+                post.executionHeight = parent.executionHeight;
+                post.executionBlockHash = parent.executionBlockHash;
+                post.executionStateRoot = parent.executionStateRoot;
+                post.outbox = parent.outbox.clone();
+            }),
+        ),
+        (
+            "Outbox appears",
+            Box::new(|parent, _| {
+                parent.outbox = OutboxCheckpoint {
+                    present: false,
+                    identity: B256::ZERO,
+                    root: B256::ZERO,
+                    count: 0,
+                }
+            }),
+        ),
+        (
+            "successor Outbox domain restarts its count",
+            Box::new(|_, post| {
+                post.outbox.identity = h("outbox", 1);
+                post.outbox.count = 0;
+            }),
+        ),
+    ];
+    for (what, edit) in accepted {
+        let (mut parent, mut post) = (parent.clone(), post.clone());
+        edit(&mut parent, &mut post);
+        check_anchors(&parent, &post).unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+
+    // The aggregation applies them to the first parent and the last post.
+    let mut s = scenario();
+    s.ranges[2].post.outbox.count = 1;
+    assert_eq!(s.run().unwrap_err().to_string(), "Outbox loses messages");
+    let mut s = scenario();
+    s.ranges[2].post.executionHeight = 100;
+    assert_eq!(
+        s.run().unwrap_err().to_string(),
+        "execution height goes back or outruns the consensus height"
+    );
 }
 
 #[test]
