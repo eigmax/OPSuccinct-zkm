@@ -786,7 +786,7 @@ dependencies = [
  "pairing",
  "rand_core 0.6.4",
  "subtle",
- "zkm-lib 2.1.0",
+ "zkm-lib 2.1.0 (git+https://github.com/ProjectZKM/Ziren.git)",
 ]
 
 [[package]]
@@ -1858,7 +1858,7 @@ dependencies = [
  "once_cell",
  "sha2",
  "signature",
- "zkm-lib 2.0.0 (git+https://github.com/ProjectZKM/Ziren?tag=v2.0.0)",
+ "zkm-lib 2.0.0",
 ]
 
 [[package]]
@@ -3534,20 +3534,20 @@ dependencies = [
  "elliptic-curve",
  "serde",
  "sha2",
- "zkm-primitives 2.0.0 (git+https://github.com/ProjectZKM/Ziren?tag=v2.0.0)",
+ "zkm-primitives 2.0.0",
 ]
 
 [[package]]
 name = "zkm-lib"
-version = "2.0.0"
-source = "git+https://github.com/ProjectZKM/Ziren.git?branch=feat%2Fkeccak-terminal-evm#d1932fd9a7efd5c17d7cfae1b3e98ab63cfbd835"
+version = "2.1.0"
+source = "git+https://github.com/ProjectZKM/Ziren.git?rev=5c54d500fb174ebaf13d622fa05e8e78990e7dd5#5c54d500fb174ebaf13d622fa05e8e78990e7dd5"
 dependencies = [
  "bincode",
  "cfg-if",
  "elliptic-curve",
  "serde",
  "sha2",
- "zkm-primitives 2.0.0 (git+https://github.com/ProjectZKM/Ziren.git?branch=feat%2Fkeccak-terminal-evm)",
+ "zkm-primitives 2.1.0 (git+https://github.com/ProjectZKM/Ziren.git?rev=5c54d500fb174ebaf13d622fa05e8e78990e7dd5)",
 ]
 
 [[package]]
@@ -3559,7 +3559,7 @@ dependencies = [
  "cfg-if",
  "serde",
  "sha2",
- "zkm-primitives 2.1.0",
+ "zkm-primitives 2.1.0 (git+https://github.com/ProjectZKM/Ziren.git)",
 ]
 
 [[package]]
@@ -3584,8 +3584,8 @@ dependencies = [
 
 [[package]]
 name = "zkm-primitives"
-version = "2.0.0"
-source = "git+https://github.com/ProjectZKM/Ziren.git?branch=feat%2Fkeccak-terminal-evm#d1932fd9a7efd5c17d7cfae1b3e98ab63cfbd835"
+version = "2.1.0"
+source = "git+https://github.com/ProjectZKM/Ziren.git?rev=5c54d500fb174ebaf13d622fa05e8e78990e7dd5#5c54d500fb174ebaf13d622fa05e8e78990e7dd5"
 dependencies = [
  "bincode",
  "blake3",
@@ -3624,8 +3624,8 @@ dependencies = [
 
 [[package]]
 name = "zkm-zkvm"
-version = "2.0.0"
-source = "git+https://github.com/ProjectZKM/Ziren.git?branch=feat%2Fkeccak-terminal-evm#d1932fd9a7efd5c17d7cfae1b3e98ab63cfbd835"
+version = "2.1.0"
+source = "git+https://github.com/ProjectZKM/Ziren.git?rev=5c54d500fb174ebaf13d622fa05e8e78990e7dd5#5c54d500fb174ebaf13d622fa05e8e78990e7dd5"
 dependencies = [
  "bincode",
  "cfg-if",
@@ -3637,8 +3637,8 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "sha2",
- "zkm-lib 2.0.0 (git+https://github.com/ProjectZKM/Ziren.git?branch=feat%2Fkeccak-terminal-evm)",
- "zkm-primitives 2.0.0 (git+https://github.com/ProjectZKM/Ziren.git?branch=feat%2Fkeccak-terminal-evm)",
+ "zkm-lib 2.1.0 (git+https://github.com/ProjectZKM/Ziren.git?rev=5c54d500fb174ebaf13d622fa05e8e78990e7dd5)",
+ "zkm-primitives 2.1.0 (git+https://github.com/ProjectZKM/Ziren.git?rev=5c54d500fb174ebaf13d622fa05e8e78990e7dd5)",
 ]
 
 [[package]]
