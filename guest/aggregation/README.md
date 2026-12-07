@@ -101,7 +101,8 @@ In the Ziren executor, without recursive verification:
 | 16 x 4 | 80 | 14.8M |
 | 16 x 11 | 192 | 35.9M |
 
-16 is the most Batches one Metis settlement accepts (`MAX_SETTLEMENT_BATCHES`).
+16 is the prover's default for the most Batches per settlement
+(`MAX_SETTLEMENT_BATCHES`); the contract sets no cap.
 
 Each sub-proof costs about 0.18M cycles (10 x 4 split):
 

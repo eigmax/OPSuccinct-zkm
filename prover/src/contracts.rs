@@ -66,7 +66,6 @@ sol! {
         function settlementProfile() external view returns (bytes32);
         function historyRegistry() external view returns (address);
         function rangeVerifier() external view returns (address);
-        function MAX_SETTLEMENT_BATCHES() external view returns (uint256);
         function outboxDomain() external view returns (bytes32);
         function successorOutboxDomain() external view returns (bytes32);
         function outboxActivationE() external view returns (uint64);

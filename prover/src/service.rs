@@ -95,10 +95,9 @@ impl Service {
                 successor: (activation != 0).then_some((activation, successor)),
             }),
         };
-        let cap: usize = contract.MAX_SETTLEMENT_BATCHES().call().await?.try_into()?;
         ensure!(
-            (1..=cap).contains(&config.max_settlement_batches),
-            "MAX_SETTLEMENT_BATCHES must be between 1 and the contract's {cap}"
+            config.max_settlement_batches >= 1,
+            "MAX_SETTLEMENT_BATCHES must be at least 1"
         );
 
         let rpc = MetisRpc::new(&config.metis_rpc);
