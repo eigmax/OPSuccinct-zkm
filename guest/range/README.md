@@ -85,7 +85,7 @@ of a Metis history archive and checks the committed bytes against
 `parent`; the witness of `parent + 1` must then open the parent's L1 source.
 
 Native tests: `cargo test -p metis-range`. They use Metis
-`spec/testvectors/source-history.tar.gz` (metis 157a98c) and check:
+`spec/testvectors/source-history.tar.gz` (metis 2b01375) and check:
 
 - a range over the whole Batch ends at the archive head, and Metis
   `ReplayAccumulator` gives the same replay commitment over the same records;

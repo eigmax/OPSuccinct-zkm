@@ -1,5 +1,5 @@
 //! Range replay of Metis test vector `spec/testvectors/source-history.tar.gz`
-//! (metis 157a98c): heights 1..=5 from Genesis, with a source switch at 4.
+//! (metis 2b01375): heights 1..=5 from Genesis, with a source switch at 4.
 use alloy_primitives::B256;
 use alloy_sol_types::SolValue;
 use anyhow::Result;
