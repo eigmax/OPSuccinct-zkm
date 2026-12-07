@@ -14,14 +14,21 @@ Cargo dependency; OPSuccinct supplies the exporter, on-chain verifier and bridge
 | [Metis prover service](prover/) | Indexes L1Settlement, proves Batches with the three guests and settles them with `acceptRange` (Postgres state machine, after op-succinct's validity proposer) |
 | [Reproduction](docs/development.md) | Generate a Ziren proof, export, build and verify on a local EVM |
 
-The Solidity backend verifies `CompactShrink<Keccak256Suite>` proofs.
-Metis `L1Settlement` verifies through the `IZKMVerifier` interface of [zkm-contracts](https://github.com/ProjectZKM/zkm-contracts)
-(submodule `contracts/lib/zkm-contracts`), normally its `ZKMVerifierGateway`:
-Groth16 and PLONK proofs go to the released Ziren v2.1.0 verifiers, shrink proofs
-to `ZirenShrinkZKMVerifier`. Clone with `--recurse-submodules`, or run
-`git submodule update --init --recursive`.
-Settlement itself (DA coverage, history checkpoints, the Accepted
-cursor) is Metis `L1Settlement`; OPSuccinct only supplies its proof verifier.
+The Solidity backend verifies `CompactShrink<Keccak256Suite>` proofs of the
+Ziren revision before 2.1, whose challenges are in the quartic extension. Cargo
+now pins Ziren 2.1, which uses the quintic extension: the exporter encodes its
+proofs (wire format v2), but the Solidity backend and its Python reference do
+not verify them yet.
+Metis `L1Settlement` calls an `IZKMVerifier` of [zkm-contracts](https://github.com/ProjectZKM/zkm-contracts),
+which Metis takes as its own dependency: `verifyProof(aggregationVkey, publicValues, proof)`
+on the verifier address it was deployed with, normally a `ZKMVerifierGateway` that
+routes Groth16 and PLONK proofs to the released Ziren v2.1.0 verifiers.
+The submodule `contracts/lib/zkm-contracts` here serves only `ZirenShrinkZKMVerifier`,
+the adapter that lets the gateway route shrink proofs to the Solidity backend.
+Clone with `--recurse-submodules`, or run `git submodule update --init --recursive`.
+Settlement itself (DA coverage, history checkpoints, the proof's public values
+and program keys, the Accepted cursor) is Metis `L1Settlement`; OPSuccinct
+supplies the guests and the prover that make the proof, and the shrink verifier.
 The Metis guests remain proposals. Cargo defines the
 Ziren revision; all generated proofs, verifier builds and measurements stay
 outside the repository.
