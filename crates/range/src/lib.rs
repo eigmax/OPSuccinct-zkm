@@ -64,10 +64,27 @@ pub struct Schedule {
 }
 
 impl RollupConfig {
+    /// The `rollupConfigHash` the range guest commits and Metis `L1Settlement`
+    /// pins (`ProofConfig.rollupConfigHash`):
+    ///
     /// `keccak256(abi.encode(keccak256(ROLLUP_CONFIG_TAG), instance, chainId,
     /// executionProfile, upgrades[0], upgrades[1], executionGenesis,
     /// hasOutbox, outboxInitial, hasSuccessor, successorHeight,
     /// successorDomain, keccak256(authority)))`, absent values zero.
+    ///
+    /// | Word | Type | Value |
+    /// | --- | --- | --- |
+    /// | `instance` | bytes32 | Metis network instance ID |
+    /// | `chainId` | uint64 | Execution chain ID |
+    /// | `executionProfile` | bytes32 | Execution profile ID of the Genesis manifest |
+    /// | `upgrades[0]`, `upgrades[1]` | uint64 | Hub upgrade heights, zero for none |
+    /// | `executionGenesis` | uint64 | Execution height of Genesis |
+    /// | `hasOutbox`, `outboxInitial` | bool, bytes32 | Whether there is an Outbox, and its initial domain (`L1Settlement.outboxDomain`) |
+    /// | `hasSuccessor`, `successorHeight`, `successorDomain` | bool, uint64, bytes32 | The scheduled successor domain (`outboxActivationE`, `successorOutboxDomain`) |
+    /// | `keccak256(authority)` | bytes32 | Hash of the exact JSON text of the L1 light-client authority |
+    ///
+    /// Thirteen words, 416 bytes. The tag is a draft: Metis defines no rollup
+    /// configuration hash yet.
     pub fn hash(&self) -> B256 {
         let outbox = self.outbox.unwrap_or(Schedule {
             initial: B256::ZERO,
@@ -383,4 +400,60 @@ pub fn replay(input: &RangeInput) -> Result<RangeOutput> {
         },
         facts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::b256;
+
+    /// The hashes are of `cast abi-encode` of the same words, computed
+    /// independently of this crate, and are also pinned for metis
+    /// `rollupConfigHash` (`testRollupConfigHashVectors`).
+    #[test]
+    fn rollup_config_hash_vectors() {
+        let config = RollupConfig {
+            instance: B256::repeat_byte(0x11),
+            chain_id: 1088,
+            execution_profile: B256::repeat_byte(0x22),
+            upgrades: [5, 9],
+            execution_genesis: 7,
+            outbox: Some(Schedule {
+                initial: B256::repeat_byte(0x33),
+                successor: Some((20, B256::repeat_byte(0x44))),
+            }),
+            authority: r#"{"genesis":"0x01"}"#.into(),
+        };
+        assert_eq!(
+            config.hash(),
+            b256!("82cbb024060de548f0379ddb1aca91812f7aa0e4ff367dd8228fe8c37511a850")
+        );
+
+        // No successor: its flag, height and domain are zero.
+        let mut no_successor = config.clone();
+        no_successor.outbox.as_mut().unwrap().successor = None;
+        assert_eq!(
+            no_successor.hash(),
+            b256!("3e818dcc7c536ac0c68ecf30b625cc49c3ca2863b459e06694fee8f4aa0d3364")
+        );
+
+        // No Outbox and no Hub upgrade.
+        let bare = RollupConfig {
+            upgrades: [0, 0],
+            outbox: None,
+            ..config.clone()
+        };
+        assert_eq!(
+            bare.hash(),
+            b256!("c59f54fcad0df2fe1e86f38f20fc80ae731f93dd7db76238fab1fc53cc07eb52")
+        );
+
+        // Every field is bound, the authority by its exact text.
+        let mut other = config.clone();
+        other.authority.push(' ');
+        assert_ne!(other.hash(), config.hash());
+        let mut other = config.clone();
+        other.execution_genesis += 1;
+        assert_ne!(other.hash(), config.hash());
+    }
 }

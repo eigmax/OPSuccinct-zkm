@@ -133,6 +133,33 @@ impl Service {
             rollup_config_hash = %commitments.rollup_config_hash,
             "programs set up"
         );
+        // L1Settlement verifies a proof of its own aggregation key over its own
+        // rollup config hash and range and DA key commitments, so a proof under
+        // any other would be rejected. The development verifier of mock mode
+        // accepts pinned pairs whatever the settlement pins.
+        if config.backend != Backend::Mock {
+            let pinned = Commitments {
+                da_vkey: contract.daVkeyCommitment().call().await?,
+                range_vkey: contract.rangeVkeyCommitment().call().await?,
+                aggregation_vkey: contract.aggregationVkey().call().await?,
+                rollup_config_hash: contract.rollupConfigHash().call().await?,
+            };
+            ensure!(
+                pinned.rollup_config_hash == commitments.rollup_config_hash,
+                "rollup config hash {} differs from the settlement's {}",
+                commitments.rollup_config_hash,
+                pinned.rollup_config_hash
+            );
+            ensure!(
+                pinned.da_vkey == commitments.da_vkey
+                    && pinned.range_vkey == commitments.range_vkey
+                    && pinned.aggregation_vkey == commitments.aggregation_vkey,
+                "program keys differ from the settlement's: DA {}, range {}, aggregation {}",
+                pinned.da_vkey,
+                pinned.range_vkey,
+                pinned.aggregation_vkey
+            );
+        }
 
         let db = Db::connect(&config.database_url, chain_id, config.settlement_address).await?;
         db.lock().await?;

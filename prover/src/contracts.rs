@@ -67,6 +67,10 @@ sol! {
         function historyRegistry() external view returns (address);
         function rangeVerifier() external view returns (address);
         function proofPublicValues(SettlementPublicValues calldata v) external view returns (bytes memory);
+        function aggregationVkey() external view returns (bytes32);
+        function rangeVkeyCommitment() external view returns (bytes32);
+        function daVkeyCommitment() external view returns (bytes32);
+        function rollupConfigHash() external view returns (bytes32);
         function outboxDomain() external view returns (bytes32);
         function successorOutboxDomain() external view returns (bytes32);
         function outboxActivationE() external view returns (uint64);
