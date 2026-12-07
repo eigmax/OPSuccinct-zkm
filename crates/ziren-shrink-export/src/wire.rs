@@ -28,6 +28,8 @@ use zkm_pcs::shard_level::types::PartialSumcheckProof;
 use zkm_pcs::{ShardProof, StarkVerifyingKey};
 
 const MAGIC: &[u8; 4] = b"ZKET";
+/// Version 2 carries the proof of Ziren 2.1: challenges in the quintic extension and no septic cumulative sums.
+pub const VERSION: u8 = 2;
 const HEADER: usize = 38; // magic, version, mode, profile ID
 type Digest = [u8; 32];
 type Bundle = JaggedPcsProofGeneric<M>;
@@ -133,7 +135,7 @@ impl Profile {
     }
 
     pub fn id(&self) -> Digest {
-        let mut bytes = b"ziren-keccak-wire-profile-v1".to_vec();
+        let mut bytes = b"ziren-keccak-wire-profile-v2".to_vec();
         bytes.extend(shrink_key_digest(&self.vk));
         bytes.extend([self.mode as u8, self.derived_sumchecks as u8]);
         bytes.extend(&self.metadata);
@@ -169,7 +171,7 @@ impl Profile {
     pub fn encode(&self, proof: &ShardProof<SC>) -> Result<Vec<u8>> {
         let tape = self.tape(proof)?;
         let mut bytes = MAGIC.to_vec();
-        bytes.extend([1, self.mode as u8]);
+        bytes.extend([VERSION, self.mode as u8]);
         bytes.extend(self.id());
         bytes.extend(field_bytes(&tape.fields));
         if self.mode == Mode::Raw {
@@ -218,7 +220,7 @@ impl Profile {
             at: 0,
         };
         ensure(
-            r.take(4)? == MAGIC && r.u8()? == 1 && r.u8()? == self.mode as u8,
+            r.take(4)? == MAGIC && r.u8()? == VERSION && r.u8()? == self.mode as u8,
             "wire header/version/mode",
         )?;
         ensure(r.take(32)? == self.id(), "wire profile mismatch")?;
@@ -443,8 +445,8 @@ impl Visit for F {
 }
 impl Visit for E {
     fn visit(&mut self, t: &mut Tape) -> Result<()> {
-        t.label("E4");
-        let mut coefficients: [F; 4] = self.as_basis_coefficients_slice().try_into().unwrap();
+        t.label("E5");
+        let mut coefficients: [F; 5] = self.as_basis_coefficients_slice().try_into().unwrap();
         coefficients.visit(t)?;
         *self = E::from_basis_coefficients_fn(|i| coefficients[i]);
         Ok(())
@@ -548,21 +550,10 @@ impl Visit for FoldOrientation {
     }
 }
 macro_rules! structure { ($ty:ty {$($field:ident),* $(,)?}) => { impl Visit for $ty { fn visit(&mut self, t: &mut Tape) -> Result<()> { t.label(stringify!($ty)); $(t.label(stringify!($field)); self.$field.visit(t)?;)* Ok(()) } } }; }
-impl Visit for zkm_pcs::septic_extension::SepticExtension<F> {
-    fn visit(&mut self, t: &mut Tape) -> Result<()> {
-        self.0.visit(t)
-    }
-}
-impl Visit for zkm_pcs::septic_digest::SepticDigest<F> {
-    fn visit(&mut self, t: &mut Tape) -> Result<()> {
-        self.0.visit(t)
-    }
-}
-structure!(zkm_pcs::septic_curve::SepticCurve<F> { x, y });
 structure!(zkm_pcs::AirOpenedValues<E> { local, next });
-structure!(zkm_pcs::ChipOpenedValues<F, E> { preprocessed, main, permutation, quotient, global_cumulative_sum, local_cumulative_sum, log_degree });
-structure!(zkm_pcs::ShardOpenedValues < F, E > { chips });
-structure!(zkm_pcs::shard_level::shard_proof::ChipCumulativeSums<F, E> { local, global });
+structure!(zkm_pcs::ChipOpenedValues<E> { preprocessed, main, permutation, quotient, local_cumulative_sum, log_degree });
+structure!(zkm_pcs::ShardOpenedValues<E> { chips });
+structure!(zkm_pcs::shard_level::shard_proof::TraceRoundCommitment<F> { commitment, original_commitment });
 structure!(zkm_pcs::shard_level::types::LogUpGkrOutput<E> { numerator, denominator });
 structure!(zkm_pcs::shard_level::types::LogupGkrRoundProof<E> { numerator_0, numerator_1, denominator_0, denominator_1, sumcheck_proof });
 structure!(zkm_pcs::shard_level::types::ChipEvaluation<E> { log_degree, main_trace_evaluations_full, preprocessed_trace_evaluations_full });
@@ -747,7 +738,7 @@ fn visit_parts(
     t: &mut Tape,
     prep_order: &[String],
 ) -> Result<()> {
-    t.label("CompactShrink/v1");
+    t.label("CompactShrink/v2");
     // A template writer zeroes fields as it visits them, so the claims a
     // derived profile omits are checked against the openings beforehand.
     let encoded_y = if t.derived && !t.decoding {
@@ -767,14 +758,18 @@ fn visit_parts(
     s.zerocheck_proof.visit(t)?;
     s.opened_values.visit(t)?;
     s.chip_heights.visit(t)?;
-    s.chip_cumulative_sums.visit(t)?;
     s.fold_orientation.visit(t)?;
     s.row_counts.visit(t)?;
     s.padding_column_counts.visit(t)?;
-    s.jagged_original_commitment.visit(t)?;
+    s.main_original_commitment.visit(t)?;
     s.preprocessed_original_commitment.visit(t)?;
     s.preprocessed_row_counts.visit(t)?;
     s.padding_row_heights.visit(t)?;
+    s.preceding_rounds.visit(t)?;
+    s.global_pow_witness.visit(t)?;
+    // The lane of the global hash chain is part of the approved geometry, like every other integer.
+    proof.global_chain_lane.visit(t)?;
+    let s: &mut JaggedShardProof<F, E> = &mut proof.jagged_shard_proof;
     if !t.derived {
         return bundle.visit(t);
     }
@@ -974,7 +969,7 @@ mod tests {
         let bytes = bincode::serialize(&proof).unwrap();
         let mut tape = Tape::writer(true, true);
         proof.visit(&mut tape).unwrap();
-        assert_eq!(tape.fields.len(), 28); // claim + two points + four coefficients
+        assert_eq!(tape.fields.len(), 35); // claim + two points + four coefficients
         tape.decoding = true;
         tape.zero = false;
         tape.metadata.clear();

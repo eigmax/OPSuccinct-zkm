@@ -147,7 +147,7 @@ pub fn export(
         Profile::from_trusted_proof(&shrink.vk, &shrink.proof, Mode::Raw, derived_sumchecks)?;
     for (name, shift) in [("marker", 0u32), ("marker_shift", 1_000_000u32)] {
         let mut packet = b"ZKET".to_vec();
-        packet.extend([1, 0]);
+        packet.extend([crate::wire::VERSION, Mode::Raw as u8]);
         packet.extend(profile.id());
         for i in 0..profile.field_count {
             packet.extend((i as u32 + 1 + shift).to_le_bytes());
@@ -265,7 +265,7 @@ pub fn export(
     let canonical = |xs: &[F]| xs.iter().map(|v| v.as_canonical_u32()).collect::<Vec<_>>();
     let app_digest = app.hash_koalabear();
     let metadata = json!({"suite":"keccak256-v1","profile_id":hash(&profile.id()),"field_count":profile.field_count,"hash_count":profile.digest_references,"derived_sumchecks":derived_sumchecks,"chips":chips,
-  "vk":{"root":hash(&vk.commit.roots()[0]),"pc_start":vk.pc_start.as_canonical_u32(),"global":canonical(&vk.initial_global_cumulative_sum.0.x.0).into_iter().chain(canonical(&vk.initial_global_cumulative_sum.0.y.0)).collect::<Vec<_>>(),"prep":vk.chip_information.iter().map(|(n,_,(w,h))|json!([n,w,h])).collect::<Vec<_>>()},
+  "vk":{"root":hash(&vk.commit.roots()[0]),"pc_start":vk.pc_start.as_canonical_u32(),"prep":vk.chip_information.iter().map(|(n,_,(w,h))|json!([n,w,h])).collect::<Vec<_>>()},
   "public_binding":{"application":canonical(&app_digest),"recursion_root":canonical(&prover.recursion_vk_root),"application_offset":pv.zkm_vk_digest[0],"root_offset":pv.vk_root[0],"complete_offset":pv.is_complete,"execution_offset":pv.contains_execution_shard,"exit_offset":pv.exit_code,"committed_offset":pv.committed_value_digest[0].0[0],"digest_offset":pv.digest[0],
     // The compact shrink commits the root digest: Poseidon2 over these
     // public-value positions, in this order (Ziren `root_public_values_digest`).
