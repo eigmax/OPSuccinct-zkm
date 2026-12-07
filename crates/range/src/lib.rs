@@ -301,9 +301,7 @@ pub fn replay(input: &RangeInput) -> Result<RangeOutput> {
             );
             let evidence: serde_json::Value =
                 serde_json::from_str(evidence).context("Genesis evidence JSON")?;
-            let range = RangeReplay::from_genesis(head, identity, schedule, authority, &evidence)?;
-            facts.insert(fact(range.published()));
-            range
+            RangeReplay::from_genesis(head, identity, schedule, authority, &evidence)?
         }
         Start::Resume(resume) => RangeReplay::resume(
             identity,
@@ -328,6 +326,9 @@ pub fn replay(input: &RangeInput) -> Result<RangeOutput> {
             },
         )?,
     };
+    // The starting parent L1 anchor: INHERIT steps reuse it, so a range that
+    // only inherits still commits to it.
+    facts.insert(fact(range.published()));
     let parent = state_anchor(range.head(), range.outbox());
     let mut accumulator = input.accumulator_before;
     for height in &input.heights {

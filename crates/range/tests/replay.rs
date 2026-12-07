@@ -193,6 +193,25 @@ fn resume_checks() -> Result<()> {
     Ok(())
 }
 
+/// A resumed range commits to its starting parent L1 anchor, as a Genesis range
+/// does, besides the sources its History authenticates.
+#[test]
+fn resumed_range_keeps_parent_fact() -> Result<()> {
+    let (parent, _) = archive().replay_to(SPLIT)?;
+    let out = replay(&resumed(B256::repeat_byte(1))?)?;
+    let mut facts = vec![
+        metis_range::fact(parent.published()),
+        metis_range::fact(parent.pending().unwrap()),
+    ];
+    facts.sort();
+    assert_eq!(out.facts, facts);
+    assert_eq!(
+        out.public_values.historyFactsDigest,
+        metis_aggregation::history_facts_digest(&out.facts)
+    );
+    Ok(())
+}
+
 /// A range must start at the replay's next height and be replayed in order.
 #[test]
 fn rejects_out_of_order_heights() -> Result<()> {
