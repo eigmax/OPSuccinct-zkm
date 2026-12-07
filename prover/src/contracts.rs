@@ -40,17 +40,14 @@ sol! {
         OutboxCheckpoint outbox;
     }
 
-    /// `SettlementRange.sol`: what `acceptRange` takes and hands to its
-    /// verifier as `abi.encode(v)`.
+    /// `SettlementRange.sol`: what a prover claims in `acceptRange`, the
+    /// settlement public values `L1Settlement` cannot derive from its own
+    /// state. The contract fills in its network, instance and profile, its
+    /// current anchor as the parent and the commitment to the Batches.
     #[derive(Debug, PartialEq, Eq)]
-    struct SettlementPublicValues {
-        bytes32 network;
-        bytes32 instance;
-        bytes32 profile;
-        bytes32 batch;
+    struct SettlementClaim {
         bytes32 replay;
         bytes32 historyCheckpointID;
-        StateAnchor parent;
         StateAnchor post;
     }
 
@@ -66,7 +63,7 @@ sol! {
         function settlementProfile() external view returns (bytes32);
         function historyRegistry() external view returns (address);
         function rangeVerifier() external view returns (address);
-        function proofPublicValues(bytes32 configName, SettlementPublicValues calldata v) external view returns (bytes memory);
+        function proofPublicValues(bytes32 configName, bytes32 batch, SettlementClaim calldata claim) external view returns (bytes memory);
         function proofConfigs(bytes32 configName) external view returns (
             bytes32 aggregationVkey,
             bytes32 rangeVkeyCommitment,
@@ -80,7 +77,7 @@ sol! {
             bytes32 configName,
             BatchManifest[] calldata manifests,
             uint32[][] calldata publicationLengths,
-            SettlementPublicValues calldata v,
+            SettlementClaim calldata claim,
             bytes calldata proof
         ) external;
     }
@@ -138,20 +135,13 @@ impl From<metis_aggregation::StateAnchor> for StateAnchor {
     }
 }
 
-/// The Metis `acceptRange` values for the aggregation guest's output. The
-/// guest also commits the rollup configuration hash and both program key
-/// commitments, which Metis's `SettlementPublicValues` does not carry.
-pub fn settlement_values(
-    guest: &metis_aggregation::SettlementPublicValues,
-) -> SettlementPublicValues {
-    SettlementPublicValues {
-        network: guest.network,
-        instance: guest.instance,
-        profile: guest.profile,
-        batch: guest.batch,
+/// The claim `acceptRange` takes for the aggregation guest's output. The
+/// rest of what the guest commits is not submitted: `L1Settlement` builds it
+/// from its own state and the named proof configuration.
+pub fn settlement_claim(guest: &metis_aggregation::SettlementPublicValues) -> SettlementClaim {
+    SettlementClaim {
         replay: guest.replay,
         historyCheckpointID: guest.historyCheckpointID,
-        parent: guest.parent.clone().into(),
         post: guest.post.clone().into(),
     }
 }

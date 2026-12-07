@@ -14,10 +14,14 @@ in-memory state (`docs/zkop/zk-metis-v5.md` §7.6–7.8).
 >   (`acceptRange` without KZG openings, up to 16 Batches) and a Metis node
 >   with the replay-input RPC of `feat/replay-input-rpc`. Neither is in Metis yet.
 > - `acceptRange` takes a proof configuration name (`PROOF_CONFIG_NAME`) and
->   the 8-field `SettlementPublicValues`; `L1Settlement` adds the named
->   configuration's rollup config hash and range and DA key commitments
->   (`proofPublicValues`) to get the 11 fields the aggregation guest commits,
->   and verifies them under the configuration's `aggregationVkey`. With a real
+>   a claim: the replay commitment, history checkpoint and post anchor.
+>   `L1Settlement` builds the rest of the 11 fields the aggregation guest
+>   commits from its own state (`proofPublicValues`): its network, instance and
+>   profile, its current anchor as the parent, the commitment to the submitted
+>   Batches, and the named configuration's rollup config hash and range and DA
+>   key commitments. It verifies them under the configuration's
+>   `aggregationVkey`. Before sending a real proof the service checks that
+>   these bytes are the ones the proof commits. With a real
 >   backend the service stops at startup if its own keys or rollup config hash
 >   differ from the configuration's. Mock mode pins those bytes on Metis's
 >   `DevelopmentProofFixtures`; a real proof has not been run through

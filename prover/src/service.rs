@@ -13,7 +13,7 @@ use crate::{
     blobs::Beacon,
     config::Config,
     contracts::{
-        BatchManifest, IDevelopmentProofFixtures, IL1Settlement, StateAnchor, settlement_values,
+        BatchManifest, IDevelopmentProofFixtures, IL1Settlement, StateAnchor, settlement_claim,
     },
     db::{Batch, Commitments, Db, Request, RequestMode, RequestStatus, RequestType},
     inputs::{self, BatchInfo, Settlement},
@@ -518,8 +518,8 @@ impl Service {
                 .as_deref()
                 .context("aggregation without public values")?,
         )?;
-        let v = settlement_values(&guest);
-        if v.parent != *anchor {
+        let claim = settlement_claim(&guest);
+        if StateAnchor::from(guest.parent.clone()) != *anchor {
             warn!(
                 id = request.id,
                 "aggregation does not start at the current anchor; cancelling"
@@ -551,15 +551,17 @@ impl Service {
             manifests.push(manifest);
         }
 
+        // The bytes the settlement will verify the proof over: its own
+        // identity and current anchor, the Batches, the claim and the named
+        // configuration's values.
+        let values = IL1Settlement::new(ctx.settlement_address, &ctx.l1)
+            .proofPublicValues(ctx.config.proof_config_name, guest.batch, claim.clone())
+            .call()
+            .await?;
         let proof = match &self.pinner {
-            // Mock: the development verifier accepts pinned pairs only, of the
-            // bytes the settlement passes it: `v` with its own rollup
-            // configuration and program key commitments.
+            // Mock: there is no proof. The development verifier accepts
+            // pinned pairs only, whatever the configuration holds.
             Some(pinner) => {
-                let values = IL1Settlement::new(ctx.settlement_address, &ctx.l1)
-                    .proofPublicValues(ctx.config.proof_config_name, v.clone())
-                    .call()
-                    .await?;
                 let proof = Bytes::from(keccak256(&values).to_vec());
                 let verifier = IL1Settlement::new(ctx.settlement_address, &ctx.l1)
                     .rangeVerifier()
@@ -581,15 +583,29 @@ impl Service {
                 }
                 proof
             }
-            None => Bytes::from(onchain_proof(
-                request
-                    .proof
-                    .as_deref()
-                    .context("aggregation without proof")?,
-            )?),
+            // A real proof verifies only over the bytes the guest committed.
+            None => {
+                ensure!(
+                    values.as_ref() == guest.abi_encode().as_slice(),
+                    "the settlement would verify other public values than the proof commits: \
+                     another network, instance, profile, parent anchor, Batch set or proof configuration"
+                );
+                Bytes::from(onchain_proof(
+                    request
+                        .proof
+                        .as_deref()
+                        .context("aggregation without proof")?,
+                )?)
+            }
         };
         let contract = IL1Settlement::new(ctx.settlement_address, &self.sender);
-        let call = contract.acceptRange(ctx.config.proof_config_name, manifests, lengths, v, proof);
+        let call = contract.acceptRange(
+            ctx.config.proof_config_name,
+            manifests,
+            lengths,
+            claim,
+            proof,
+        );
         call.call().await.context("acceptRange would revert")?;
         let receipt = call.send().await?.get_receipt().await?;
         ensure!(
@@ -848,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn metis_values_drop_the_guest_only_fields() {
+    fn claim_is_what_the_settlement_cannot_derive() {
         let anchor = |h: u64| metis_aggregation::StateAnchor {
             consensusHeight: h,
             consensusBlockID: B256::repeat_byte(h as u8),
@@ -876,20 +892,16 @@ mod tests {
             parent: anchor(9),
             post: anchor(20),
         };
-        let v = settlement_values(&guest);
-        // Same encoding as Metis's 8-field struct built field by field.
+        let claim = settlement_claim(&guest);
+        // Same encoding as Metis's `SettlementClaim` built field by field.
         let expected = (
-            guest.network,
-            guest.instance,
-            guest.profile,
-            guest.batch,
             guest.replay,
             guest.historyCheckpointID,
-            StateAnchor::from(guest.parent.clone()),
             StateAnchor::from(guest.post.clone()),
         )
             .abi_encode_params();
-        assert_eq!(v.abi_encode(), expected);
-        assert_eq!(metis_aggregation::StateAnchor::from(v.post), guest.post);
+        assert_eq!(claim.abi_encode(), expected);
+        assert_eq!(claim.abi_encode().len(), 12 * 32);
+        assert_eq!(metis_aggregation::StateAnchor::from(claim.post), guest.post);
     }
 }
