@@ -1,15 +1,22 @@
-//! Proving with the Ziren SDK, in this process.
+//! Proving with the Ziren SDK: in this process, or on a proving network that
+//! the SDK sends the program and its input to.
 //!
 //! DA and state proofs are compressed, so that the aggregation guest can
 //! verify them recursively; the aggregation proof is Groth16 or PLONK for the
 //! on-chain verifier. In mock mode every guest is only executed: proofs are
-//! placeholders, and the aggregation skips the recursive checks.
+//! placeholders, and the aggregation skips the recursive checks. A proving
+//! network makes compressed and Groth16 proofs, so the aggregation proof is
+//! Groth16 there.
 use alloy_primitives::B256;
 use anyhow::{Context, Result};
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use zkm_sdk::{
-    HashableKey, ProverClient, ZKMProof, ZKMProofWithPublicValues, ZKMProvingKey, ZKMStdin,
-    ZKMVerifyingKey,
+    HashableKey, NetworkProver, ProverClient, ZKMProof, ZKMProofWithPublicValues, ZKMProvingKey,
+    ZKMStdin, ZKMVerifyingKey,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -20,6 +27,42 @@ pub enum Backend {
     Cpu,
     /// Local GPU proving (Ziren's CUDA prover server).
     Cuda,
+    /// A Ziren proving network. The programs are set up locally for their
+    /// keys; the proofs are requested over RPC and polled.
+    Network,
+}
+
+/// How to reach the proving network of [`Backend::Network`].
+#[derive(Debug, Clone, Default)]
+pub struct Network {
+    /// gRPC endpoint; `https://` uses TLS.
+    pub endpoint: Option<String>,
+    /// File holding the user token sent with every request.
+    pub token_file: Option<String>,
+    /// Give up on a proof after this long. None waits without limit.
+    pub timeout: Option<Duration>,
+}
+
+impl Network {
+    /// The settings a network backend cannot start without, and the proof
+    /// system it cannot make.
+    pub fn check(&self, aggregation_mode: AggregationMode) -> Result<(&str, &str)> {
+        let endpoint = self
+            .endpoint
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .context("the network backend needs ENDPOINT")?;
+        let token_file = self
+            .token_file
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .context("the network backend needs FLEET_TOKEN_FILE")?;
+        anyhow::ensure!(
+            aggregation_mode == AggregationMode::Groth16,
+            "the proving network makes Groth16 proofs, not PLONK"
+        );
+        Ok((endpoint, token_file))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -50,6 +93,8 @@ pub struct Prover {
     pub client: ProverClient,
     pub backend: Backend,
     pub aggregation_mode: AggregationMode,
+    /// Limit of one network proof.
+    pub timeout: Option<Duration>,
     pub da: Program,
     pub range: Program,
     pub aggregation: Program,
@@ -68,12 +113,22 @@ impl Prover {
     pub fn new(
         backend: Backend,
         aggregation_mode: AggregationMode,
+        network: &Network,
         elfs: [&Path; 3],
     ) -> Result<Self> {
         let client = match backend {
             Backend::Mock => ProverClient::mock(),
             Backend::Cpu => ProverClient::cpu(),
             Backend::Cuda => ProverClient::cuda(),
+            Backend::Network => {
+                let (endpoint, token_file) = network.check(aggregation_mode)?;
+                ProverClient {
+                    prover: Box::new(NetworkProver::with_overrides(
+                        Some(token_file.to_owned()),
+                        Some(endpoint.to_owned()),
+                    )?),
+                }
+            }
         };
         let load = |path: &Path| -> Result<Program> {
             let elf = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
@@ -87,6 +142,7 @@ impl Prover {
             client,
             backend,
             aggregation_mode,
+            timeout: network.timeout,
         })
     }
 
@@ -118,7 +174,11 @@ impl Prover {
         let cycles = (self.backend == Backend::Mock)
             .then(|| self.cycles(&program.elf, &stdin))
             .transpose()?;
-        let proof = self.client.prove(&program.pk, stdin).compressed().run()?;
+        let mut prove = self.client.prove(&program.pk, stdin).compressed();
+        if let Some(timeout) = self.timeout {
+            prove = prove.timeout(timeout);
+        }
+        let proof = prove.run()?;
         Self::finish(proof, cycles, start)
     }
 
@@ -144,10 +204,13 @@ impl Prover {
         let cycles = mock
             .then(|| self.cycles(&self.aggregation.elf, &stdin))
             .transpose()?;
-        let prove = self
+        let mut prove = self
             .client
             .prove(&self.aggregation.pk, stdin)
             .set_skip_deferred_proof_verification(mock);
+        if let Some(timeout) = self.timeout {
+            prove = prove.timeout(timeout);
+        }
         let proof = match self.aggregation_mode {
             AggregationMode::Groth16 => prove.groth16().run()?,
             AggregationMode::Plonk => prove.plonk().run()?,
@@ -163,3 +226,47 @@ pub fn onchain_proof(stored: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub type SharedProver = Arc<Prover>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_settings_are_checked() {
+        let full = Network {
+            endpoint: Some("https://prover.example".into()),
+            token_file: Some("/run/secrets/token".into()),
+            timeout: None,
+        };
+        assert_eq!(
+            full.check(AggregationMode::Groth16).unwrap(),
+            ("https://prover.example", "/run/secrets/token")
+        );
+        assert_eq!(
+            full.check(AggregationMode::Plonk).unwrap_err().to_string(),
+            "the proving network makes Groth16 proofs, not PLONK"
+        );
+        let no_endpoint = Network {
+            endpoint: Some(String::new()),
+            ..full.clone()
+        };
+        assert_eq!(
+            no_endpoint
+                .check(AggregationMode::Groth16)
+                .unwrap_err()
+                .to_string(),
+            "the network backend needs ENDPOINT"
+        );
+        let no_token = Network {
+            token_file: None,
+            ..full
+        };
+        assert_eq!(
+            no_token
+                .check(AggregationMode::Groth16)
+                .unwrap_err()
+                .to_string(),
+            "the network backend needs FLEET_TOKEN_FILE"
+        );
+    }
+}

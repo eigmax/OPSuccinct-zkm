@@ -74,6 +74,17 @@ pub struct Service {
 
 impl Service {
     pub async fn new(config: Config) -> Result<Self> {
+        let network = crate::proving::Network {
+            endpoint: config.network_endpoint.clone(),
+            token_file: config.network_token_file.clone(),
+            timeout: config
+                .network_proof_timeout_secs
+                .map(std::time::Duration::from_secs),
+        };
+        // Before any connection: a network backend that cannot start.
+        if config.backend == Backend::Network {
+            network.check(config.aggregation_mode)?;
+        }
         let l1 = ProviderBuilder::new()
             .connect(&config.l1_rpc)
             .await?
@@ -114,6 +125,7 @@ impl Service {
                 Prover::new(
                     c.backend,
                     c.aggregation_mode,
+                    &network,
                     [&c.da_elf, &c.range_elf, &c.aggregation_elf],
                 )
             })

@@ -60,6 +60,16 @@ pub struct Config {
         default_value = "groth16"
     )]
     pub aggregation_mode: AggregationMode,
+    /// Network backend: gRPC endpoint of the proving network.
+    #[arg(long = "network-endpoint", env = "ENDPOINT")]
+    pub network_endpoint: Option<String>,
+    /// Network backend: file holding the proving network's user token.
+    #[arg(long = "network-token-file", env = "FLEET_TOKEN_FILE")]
+    pub network_token_file: Option<String>,
+    /// Network backend: give up on one proof after this many seconds, and
+    /// request it again. Unset waits without limit.
+    #[arg(long = "network-proof-timeout", env = "NETWORK_PROOF_TIMEOUT_SECS")]
+    pub network_proof_timeout_secs: Option<u64>,
     /// Guest ELFs, as built by `guest/build.sh`.
     #[arg(
         long,
@@ -138,5 +148,36 @@ mod tests {
             config.proof_config_name,
             keccak256("metis_genesis_proof_config")
         );
+    }
+
+    #[test]
+    fn network_backend_settings_parse() {
+        let config = Config::try_parse_from([
+            "prover",
+            "--l1-rpc=http://l1",
+            "--l1-beacon-rpc=http://beacon",
+            "--metis-rpc=http://metis",
+            "--database-url=postgres://db",
+            "--settlement-address=0x0000000000000000000000000000000000000001",
+            "--prover-private-key=0x01",
+            "--da-elf=da",
+            "--range-elf=range",
+            "--aggregation-elf=aggregation",
+            "--backend=network",
+            "--network-endpoint=https://prover.example",
+            "--network-token-file=/run/secrets/token",
+            "--network-proof-timeout=3600",
+        ])
+        .unwrap();
+        assert_eq!(config.backend, crate::proving::Backend::Network);
+        assert_eq!(
+            config.network_endpoint.as_deref(),
+            Some("https://prover.example")
+        );
+        assert_eq!(
+            config.network_token_file.as_deref(),
+            Some("/run/secrets/token")
+        );
+        assert_eq!(config.network_proof_timeout_secs, Some(3600));
     }
 }

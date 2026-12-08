@@ -105,10 +105,39 @@ cp prover/.env.example .env   # fill in
 cargo run --release -p metis-prover --bin prover
 ```
 
-`PROVER_BACKEND` is `mock` (execute only; placeholder proofs), `cpu` or
-`cuda` (Ziren SDK, in process). DA and state proofs are compressed; the
-aggregation proof is `AGGREGATION_PROOF_MODE` (`groth16` or `plonk`). All
-settings: `cargo run -p metis-prover --bin prover -- --help`.
+`PROVER_BACKEND` selects where proofs are made:
+
+| Backend | Proofs |
+| --- | --- |
+| `mock` | None: every guest is only executed, and the proofs are placeholders |
+| `cpu`, `cuda` | Ziren SDK, in this process |
+| `network` | A Ziren proving network. The service sets the programs up locally for their keys, sends each program with its input, and polls for the proof |
+
+DA and state proofs are compressed; the aggregation proof is
+`AGGREGATION_PROOF_MODE` (`groth16` or `plonk`). All settings:
+`cargo run -p metis-prover --bin prover -- --help`.
+
+The network backend needs:
+
+```sh
+PROVER_BACKEND=network
+ENDPOINT=https://...             # gRPC endpoint of the proving network
+FLEET_TOKEN_FILE=/path/to/token  # user token, sent with every request
+NETWORK_PROOF_TIMEOUT_SECS=3600  # optional: give up on one proof, then retry
+```
+
+- The network makes compressed and Groth16 proofs, so the service refuses
+  to start with `AGGREGATION_PROOF_MODE=plonk`.
+- For an `https://` endpoint the SDK also reads `CA_CERT_PATH` (a private CA)
+  and `DOMAIN_NAME` (server name, if not the endpoint's host). It reads
+  `ZKM_PROOF_POLL_INTERVAL` (milliseconds), `SHARD_SIZE` and `MAX_PROVER_NUM`
+  too.
+- A network may accept only programs registered with it. The three ELFs must
+  be the ones whose keys the proof configuration holds: the startup check of
+  the keys is the same as for a local backend.
+- `MAX_CONCURRENT_PROOFS` bounds the requests in flight. The compressed DA
+  and state proofs go to the network inside the aggregation request, as its
+  recursion inputs.
 
 ## Changing the proof configuration
 
