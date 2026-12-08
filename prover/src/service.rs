@@ -420,14 +420,21 @@ impl Service {
         if live.iter().any(|r| r.start_height as u64 == start) {
             return Ok(());
         }
-        let (proven, oldest) = self.proven_prefix(frontier).await?;
+        // One settlement holds Batches of one source profile only; the
+        // aggregation guest rejects any other.
+        let manifests: Vec<&[u8]> = frontier.iter().map(|b| b.manifest.as_slice()).collect();
+        let group = &frontier[..same_source_prefix(&manifests)?];
+        let (proven, oldest) = self.proven_prefix(group).await?;
         if proven.is_empty() {
             return Ok(());
         }
+        // A group that ends at a source profile change cannot grow.
+        let closed = proven.len() == group.len() && group.len() < frontier.len();
         let waited = oldest
             .map(|t| (chrono::Utc::now().naive_utc() - t).num_seconds() as u64)
             .unwrap_or_default();
-        if proven.len() < self.ctx.config.min_settlement_batches
+        if !closed
+            && proven.len() < self.ctx.config.min_settlement_batches
             && waited < self.ctx.config.max_settlement_delay
         {
             return Ok(());
@@ -654,6 +661,20 @@ impl Service {
 }
 
 /// Split heights `start..=end` of a Batch into state proofs of at most `size` heights.
+/// Length of the leading run of `manifests` (`abi.encode(BatchManifest)`, in
+/// height order) with the source protocol profile of the first: the Batches
+/// one settlement can hold, by the boundary the aggregation guest enforces.
+pub fn same_source_prefix(manifests: &[&[u8]]) -> Result<usize> {
+    let mut first = None;
+    for (i, manifest) in manifests.iter().enumerate() {
+        let source = metis_da::Manifest::abi_decode(manifest)?.sourceProtocolProfileId;
+        if *first.get_or_insert(source) != source {
+            return Ok(i);
+        }
+    }
+    Ok(manifests.len())
+}
+
 pub fn state_ranges(start: u64, end: u64, size: u64) -> Vec<(u64, u64)> {
     let size = size.max(1);
     let mut out = Vec::new();
@@ -912,6 +933,38 @@ mod tests {
             state_ranges(5, 9, 0),
             vec![(5, 5), (6, 6), (7, 7), (8, 8), (9, 9)]
         );
+    }
+
+    #[test]
+    fn a_settlement_group_ends_at_a_source_profile_change() {
+        use alloy_sol_types::SolValue;
+        let manifest = |source: u8| {
+            metis_da::Manifest {
+                networkInstanceId: B256::ZERO,
+                settlementProfileId: B256::ZERO,
+                sourceProtocolProfileId: B256::repeat_byte(source),
+                daCodecVersion: 1,
+                startHeight: 1,
+                endHeight: 1,
+                parentBlockId: B256::ZERO,
+                lastBlockId: B256::ZERO,
+                replayCommitment: B256::ZERO,
+                encodedLength: 1,
+                blobVersionedHashes: vec![B256::ZERO],
+            }
+            .abi_encode()
+        };
+        let of = |sources: &[u8]| {
+            let manifests: Vec<Vec<u8>> = sources.iter().map(|s| manifest(*s)).collect();
+            let manifests: Vec<&[u8]> = manifests.iter().map(Vec::as_slice).collect();
+            same_source_prefix(&manifests).unwrap()
+        };
+        assert_eq!(of(&[]), 0);
+        assert_eq!(of(&[1]), 1);
+        assert_eq!(of(&[1, 1, 1]), 3);
+        assert_eq!(of(&[1, 1, 2, 2]), 2);
+        assert_eq!(of(&[1, 2, 1]), 1);
+        assert!(same_source_prefix(&[b"not a manifest"]).is_err());
     }
 
     #[test]
