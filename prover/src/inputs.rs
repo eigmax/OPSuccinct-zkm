@@ -11,10 +11,9 @@
 //! here and again in the guest.
 use crate::metis_rpc::{MetisRpc, ReplayConfig};
 use alloy_primitives::B256;
-use alloy_rlp::Header;
 use anyhow::{Context, Result, ensure};
 use metis_aggregation::{OutboxCheckpoint, StateAnchor, replay_init};
-use metis_protocol::normal::{Head, ReplayRecord, WitnessSections};
+use metis_protocol::normal::{Head, ReplayRecord};
 use metis_range::{
     HeightInput, OutboxState, RangeInput, ResumeInput, RollupConfig, Schedule, Start, replay,
     replay_step,
@@ -81,9 +80,11 @@ pub async fn height(rpc: &MetisRpc, h: u64) -> Result<HeightInput> {
         (1, _) => input
             .header
             .context("node did not return the execution header")?,
-        // An invalid execution: the replay needs the rejected candidate header,
-        // which the node does not store.
-        (3, 2) => anyhow::bail!("height {h}: candidate header not available from the node"),
+        // An invalid execution: the replay executes the rejected candidate,
+        // whose header a node keeps from the version that serves it on.
+        (3, 2) => input
+            .candidate_header
+            .with_context(|| format!("height {h}: candidate header not available from the node"))?,
         _ => vec![],
     };
     Ok(HeightInput {
@@ -117,22 +118,17 @@ async fn start_after(
     let at = rpc.replay_input(parent).await?;
     let record = ReplayRecord::from_ssz_bytes(&at.record)
         .map_err(|e| anyhow::anyhow!("record SSZ: {e:?}"))?;
-    let next = rpc.replay_input(parent + 1).await?;
-    let sections = WitnessSections::decode(&next.witness)?;
-    // geth ExtWitness: [headers, codes, nodes, keys].
-    let execution = rlp_items(sections.execution)?;
-    let nodes = rlp_items(execution.get(2).context("missing witness nodes")?)?
-        .into_iter()
-        .map(|node| Ok(Header::decode_bytes(&mut &node[..], false)?.to_vec()))
-        .collect::<Result<Vec<_>>>()?;
+    // Both openings are of the parent's state. The witness of the next height
+    // holds them only when that height touches them, so the node exports them.
+    let (source_frontier, origin_nodes) = rpc.replay_resume(parent).await?;
     let start = Start::Resume(Box::new(ResumeInput {
         parent_header: record.header.as_ssz_bytes(),
         outbox,
         published: at
             .published
             .context("node returned no published L1 source")?,
-        source_frontier: sections.native_frontier.to_vec(),
-        origin_nodes: nodes,
+        source_frontier,
+        origin_nodes,
     }));
     Ok((start, at.pending_history))
 }
@@ -143,23 +139,6 @@ fn outbox_state(o: &OutboxCheckpoint) -> Option<OutboxState> {
         root: o.root,
         count: o.count,
     })
-}
-
-/// The RLP items of the list `raw`, each with its header.
-fn rlp_items(raw: &[u8]) -> Result<Vec<&[u8]>> {
-    let mut payload = raw;
-    let list = Header::decode(&mut payload)?;
-    ensure!(list.list, "not an RLP list");
-    let mut payload = &payload[..list.payload_length];
-    let mut items = Vec::new();
-    while !payload.is_empty() {
-        let before = payload;
-        let item = Header::decode(&mut payload)?;
-        let len = before.len() - payload.len() + item.payload_length;
-        items.push(&before[..len]);
-        payload = &before[len..];
-    }
-    Ok(items)
 }
 
 /// A Batch as the state inputs need it.

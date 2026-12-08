@@ -1,5 +1,5 @@
 //! Client for the Metis node's replay-input RPC (`metis_getReplayInput`,
-//! `metis_getReplayWitness`, `metis_getReplayConfig`).
+//! `metis_getReplayWitness`, `metis_getReplayResume`, `metis_getReplayConfig`).
 use alloy_primitives::{B256, Bytes, U64, U256};
 use anyhow::{Context, Result, bail, ensure};
 use metis_range::L1Source;
@@ -31,6 +31,9 @@ pub struct ReplayInput {
     pub witness: Vec<u8>,
     /// RLP execution header, for NORMAL records.
     pub header: Option<Vec<u8>>,
+    /// RLP execution header of the candidate this height rejected for its
+    /// execution hash.
+    pub candidate_header: Option<Vec<u8>>,
     /// L1 History supplied at this height.
     pub history: Option<String>,
     /// The L1 source published as of this height.
@@ -47,12 +50,12 @@ struct RawInput {
     witness_hash: B256,
     witness_parts: U64,
     header: Option<Bytes>,
+    candidate_header: Option<Bytes>,
     history: Option<Box<serde_json::value::RawValue>>,
     published: Option<RawSource>,
     pending_history: Option<Box<serde_json::value::RawValue>>,
 }
-// Also on the wire, unused here: `head`, `witnessPartBytes`, `candidateHeader`
-// (always null: the node does not store it), and `published.anchorRoot` /
+// Also on the wire, unused here: `head`, `witnessPartBytes`, and `published.anchorRoot` /
 // `published.input` (the raw SSZ anchor).
 
 #[derive(Deserialize)]
@@ -129,6 +132,26 @@ impl MetisRpc {
         })
     }
 
+    /// What a replay resumed after `height` authenticates in the state of
+    /// `height`: the RLP frontier opening the published L1 source under its
+    /// consensus root, and the trie nodes opening L1Origin's latest record
+    /// under its execution root.
+    pub async fn replay_resume(&self, height: u64) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Raw {
+            source_frontier: Bytes,
+            origin_nodes: Vec<Bytes>,
+        }
+        let raw: Raw = self
+            .call("metis_getReplayResume", json!([format!("{height:#x}")]))
+            .await?;
+        Ok((
+            raw.source_frontier.to_vec(),
+            raw.origin_nodes.iter().map(|n| n.to_vec()).collect(),
+        ))
+    }
+
     pub async fn replay_input(&self, height: u64) -> Result<ReplayInput> {
         let h = format!("{height:#x}");
         let raw: RawInput = self.call("metis_getReplayInput", json!([h])).await?;
@@ -155,6 +178,7 @@ impl MetisRpc {
             record: raw.record.to_vec(),
             witness,
             header: raw.header.map(|h| h.to_vec()),
+            candidate_header: raw.candidate_header.map(|h| h.to_vec()),
             history: raw.history.map(|h| bare(h.get())).transpose()?,
             published: raw
                 .published
