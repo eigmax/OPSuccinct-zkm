@@ -323,12 +323,14 @@ impl Db {
         start: u64,
         end: u64,
         batch_ids: &[B256],
+        checkpoint: Option<B256>,
     ) -> Result<i64> {
         let ids: Vec<Vec<u8>> = batch_ids.iter().map(|b| b.to_vec()).collect();
         let (n,): (i64,) = sqlx::query_as(
             "SELECT count(*) FROM requests
              WHERE l1_chain_id = $1 AND settlement_address = $2 AND req_type = $3
-                 AND start_height = $4 AND end_height = $5 AND batch_ids = $6 AND status = 5",
+                 AND start_height = $4 AND end_height = $5 AND batch_ids = $6 AND status = 5
+                 AND attempts > 0 AND history_checkpoint_id IS NOT DISTINCT FROM $7",
         )
         .bind(self.chain_id)
         .bind(&self.settlement)
@@ -336,6 +338,7 @@ impl Db {
         .bind(start as i64)
         .bind(end as i64)
         .bind(ids)
+        .bind(checkpoint.map(|c| c.to_vec()))
         .fetch_one(&self.pool)
         .await?;
         Ok(n)
@@ -426,6 +429,20 @@ impl Db {
     pub async fn fail(&self, id: i64, error: &str) -> Result<()> {
         sqlx::query(
             "UPDATE requests SET status = 5, error = $2, attempts = attempts + 1, updated_at = now()
+             WHERE id = $1 AND status IN (0, 1, 2, 3)",
+        )
+        .bind(id)
+        .bind(error)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Fail a request whose input could not be built. No proof was tried, so
+    /// it is not an attempt: `failures` does not count it.
+    pub async fn fail_input(&self, id: i64, error: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE requests SET status = 5, error = $2, updated_at = now()
              WHERE id = $1 AND status IN (0, 1, 2, 3)",
         )
         .bind(id)

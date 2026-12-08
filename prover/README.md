@@ -76,7 +76,10 @@ Every `LOOP_INTERVAL` seconds:
    pair `(values, keccak256(values))`, `values` being `proofPublicValues` of
    the settlement, is first pinned on `DevelopmentProofFixtures`.
 
-A request that fails `MAX_ATTEMPTS` times is not asked again. A restart
+A request whose proof fails `MAX_ATTEMPTS` times is not asked again; an
+aggregation is counted under its checkpoint, so a later checkpoint starts
+over. A request whose input could not be read from the nodes, for example
+L1 state the node has pruned, is asked again without being counted. A restart
 cancels the requests that were running (not counted as failures). Every
 query filters on the program keys and rollup configuration hash, so
 upgrading a program retires the old rows.

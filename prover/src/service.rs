@@ -325,7 +325,7 @@ impl Service {
         checkpoint: Option<B256>,
     ) -> Result<()> {
         let db = &self.ctx.db;
-        if db.failures(t, start, end, batches).await? >= self.ctx.config.max_attempts {
+        if db.failures(t, start, end, batches, checkpoint).await? >= self.ctx.config.max_attempts {
             warn!(?t, start, end, "request failed too often; not retrying");
             return Ok(());
         }
@@ -542,7 +542,11 @@ impl Service {
             };
             if let Err(e) = outcome {
                 error!(id, "request failed: {e:#}");
-                self.ctx.db.fail(id, &format!("{e:#}")).await?;
+                if e.is::<InputUnavailable>() {
+                    self.ctx.db.fail_input(id, &format!("{e:#}")).await?;
+                } else {
+                    self.ctx.db.fail(id, &format!("{e:#}")).await?;
+                }
             }
         }
         Ok(())
@@ -723,17 +727,53 @@ fn request_facts(r: &Request) -> Result<Vec<Vec<u8>>> {
 /// Build the input of `request`, prove it and store the result.
 async fn prove(ctx: Arc<Shared>, request: Request) -> Result<()> {
     let started = std::time::Instant::now();
-    let (stdin, facts, subproofs) = match request.req_type {
-        RequestType::Da => (da_stdin(&ctx, &request).await?, None, vec![]),
+    let (stdin, facts, subproofs) = input(&ctx, &request)
+        .await
+        .map_err(|e| e.context(InputUnavailable))?;
+    prove_input(ctx, request, started, stdin, facts, subproofs).await
+}
+
+async fn input(ctx: &Shared, request: &Request) -> Result<Input> {
+    Ok(match request.req_type {
+        RequestType::Da => (da_stdin(ctx, request).await?, None, vec![]),
         RequestType::State => {
-            let (stdin, facts) = state_stdin(&ctx, &request).await?;
+            let (stdin, facts) = state_stdin(ctx, request).await?;
             (stdin, Some(facts), vec![])
+/// Marks an error of building a proof's input: the L1 or Metis node did not
+/// serve what the input needs, for example state it has pruned. Such a
+/// failure is retried without counting against `MAX_ATTEMPTS`, and the next
+/// request may name a later checkpoint.
+#[derive(Debug)]
+struct InputUnavailable;
+
+impl std::fmt::Display for InputUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("proof input unavailable")
+    }
+}
+
+impl std::error::Error for InputUnavailable {}
+
         }
         RequestType::Aggregation => {
-            let (stdin, subproofs) = aggregation_stdin(&ctx, &request).await?;
+            let (stdin, subproofs) = aggregation_stdin(ctx, request).await?;
             (stdin, None, subproofs)
         }
-    };
+    })
+}
+
+/// A proof's stdin, the facts a state proof stores, and an aggregation's
+/// subproofs.
+type Input = (ZKMStdin, Option<serde_json::Value>, Vec<(Vec<u8>, bool)>);
+
+async fn prove_input(
+    ctx: Arc<Shared>,
+    request: Request,
+    started: std::time::Instant,
+    stdin: ZKMStdin,
+    facts: Option<serde_json::Value>,
+    subproofs: Vec<(Vec<u8>, bool)>,
+) -> Result<()> {
     ctx.db
         .set_witnessgen_duration(request.id, started.elapsed().as_millis() as u64)
         .await?;

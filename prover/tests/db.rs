@@ -127,13 +127,13 @@ async fn request_lifecycle() {
     // Failures count per heights and Batches.
     db.fail(state, "boom").await.unwrap();
     assert_eq!(
-        db.failures(RequestType::State, 1, 10, &[batch])
+        db.failures(RequestType::State, 1, 10, &[batch], None)
             .await
             .unwrap(),
         1
     );
     assert_eq!(
-        db.failures(RequestType::State, 1, 10, &[B256::ZERO])
+        db.failures(RequestType::State, 1, 10, &[B256::ZERO], None)
             .await
             .unwrap(),
         0
@@ -171,6 +171,44 @@ async fn request_lifecycle() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[tokio::test]
+async fn failures_count_proofs_under_one_checkpoint() {
+    let Some(db) = db(4).await else { return };
+    let c = commitments(0x30);
+    let batches = [B256::repeat_byte(0xbc)];
+    let (old, new) = (B256::repeat_byte(1), B256::repeat_byte(2));
+    let failures = |checkpoint| db.failures(RequestType::Aggregation, 1, 39, &batches, checkpoint);
+    let ask = |checkpoint| {
+        db.insert_request(
+            RequestType::Aggregation,
+            RequestMode::Mock,
+            1,
+            39,
+            &batches,
+            Some(checkpoint),
+            &c,
+        )
+    };
+
+    // An input that could not be built is not an attempt.
+    let id = ask(old).await.unwrap();
+    db.fail_input(id, "state pruned").await.unwrap();
+    assert_eq!(failures(Some(old)).await.unwrap(), 0);
+    assert!(
+        db.live_requests(RequestType::Aggregation, 0, &c)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // A failed proof is, under its checkpoint only.
+    let id = ask(old).await.unwrap();
+    db.fail(id, "boom").await.unwrap();
+    assert_eq!(failures(Some(old)).await.unwrap(), 1);
+    assert_eq!(failures(Some(new)).await.unwrap(), 0);
+    assert_eq!(failures(None).await.unwrap(), 0);
 }
 
 #[tokio::test]
