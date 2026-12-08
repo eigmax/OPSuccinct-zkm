@@ -465,16 +465,50 @@ fn gloas_history() {
     // A Fulu fact is authenticated whole.
     assert!(with(1, &|f| f.beacon.0[0] ^= 1).is_err());
     assert!(with(1, &|f| f.execution.0[0] ^= 1).is_err());
-    // A Gloas fact only in its execution block.
+    // A Gloas fact too: its Beacon block and slot along the Beacon headers
+    // below the checkpoint, its execution block along the execution headers.
     assert!(with(2, &|f| f.execution.0[0] ^= 1).is_err());
     assert!(with(3, &|f| f.execution = l1.fact(3).execution).is_err());
-    with(2, &|f| f.beacon.0[0] ^= 1).unwrap();
-    // Gloas Beacon blocks can share an execution block.
-    with(3, &|f| f.execution = facts[2].execution).unwrap();
-    // Which check a fact gets follows from its slot, which its range proof
-    // commits: given a Gloas slot, a fact is checked as a Gloas fact.
-    with(1, &|f| f.slot = GLOAS).unwrap();
+    assert!(with(2, &|f| f.beacon.0[0] ^= 1).is_err());
+    assert!(with(2, &|f| f.slot += 1).is_err());
+    assert!(with(3, &|f| f.beacon = l1.fact(8).beacon).is_err());
+    // A fact cannot change fork to get the other check.
+    assert!(with(1, &|f| f.slot = GLOAS).is_err());
     assert!(with(2, &|f| f.slot = GLOAS - 1).is_err());
+    // Which execution block a Gloas Beacon block builds on is not told here:
+    // Gloas blocks can share one, and the range guest checks the pairing.
+    with(3, &|f| f.execution = facts[2].execution).unwrap();
+
+    // The Beacon headers run from the checkpoint block's parent down to the
+    // oldest Gloas fact, here slots 9 to 7 under the checkpoint of slot 10.
+    let slots = [2, 4, 7, 9];
+    let encoded: Vec<Vec<u8>> = facts.iter().map(Fact::encode).collect();
+    let refs: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+    let full = l1.witness(10, &slots);
+    assert_eq!(full.ancestors.len(), 3);
+    type Tamper<'a> = &'a dyn Fn(&mut HistoryWitness);
+    let cases: [(&str, Tamper); 5] = [
+        ("no Beacon ancestors", &|w| w.ancestors.clear()),
+        ("ancestors short of the oldest fact", &|w| {
+            w.ancestors.pop();
+        }),
+        ("ancestors past the oldest fact", &|w| {
+            w.ancestors = l1.witness(10, &[6]).ancestors
+        }),
+        ("ancestors out of order", &|w| w.ancestors.swap(0, 1)),
+        ("changed ancestor", &|w| w.ancestors[2].slot += 1),
+    ];
+    for (what, tamper) in cases {
+        let mut w = full.clone();
+        tamper(&mut w);
+        assert!(
+            authenticate_history(&w, &refs, GLOAS).is_err(),
+            "accepted: {what}"
+        );
+    }
+    // A fact of the checkpoint block itself needs none.
+    assert!(l1.witness(9, &[9]).ancestors.is_empty());
+    run(9, &[l1.fact(9)], GLOAS).unwrap();
 
     // The last payload before Gloas is the checkpoint L1 block of the first
     // Gloas checkpoint:

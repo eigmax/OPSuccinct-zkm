@@ -120,7 +120,11 @@ impl MetisRpc {
         Ok(ReplayConfig {
             manifest: text(c.manifest)?,
             authority: text(c.authority)?,
-            evidence: text(c.evidence)?,
+            // The replay runs no light client: it reads two headers of this.
+            evidence: metis_range::bare_evidence(
+                &serde_json::from_str(&text(c.evidence)?).context("evidence JSON")?,
+            )
+            .to_string(),
             commitments: text(c.commitments)?,
         })
     }
@@ -151,7 +155,7 @@ impl MetisRpc {
             record: raw.record.to_vec(),
             witness,
             header: raw.header.map(|h| h.to_vec()),
-            history: raw.history.map(|h| h.get().to_owned()),
+            history: raw.history.map(|h| bare(h.get())).transpose()?,
             published: raw
                 .published
                 .map(|p| -> Result<L1Source> {
@@ -168,9 +172,15 @@ impl MetisRpc {
                     })
                 })
                 .transpose()?,
-            pending_history: raw.pending_history.map(|h| h.get().to_owned()),
+            pending_history: raw.pending_history.map(|h| bare(h.get())).transpose()?,
         })
     }
+}
+
+/// The part of a History the replay reads (`metis_range::bare_history`).
+fn bare(history: &str) -> Result<String> {
+    let history = serde_json::from_str(history).context("History JSON")?;
+    Ok(metis_range::bare_history(&history).to_string())
 }
 
 #[cfg(test)]

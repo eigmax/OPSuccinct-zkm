@@ -17,8 +17,8 @@ alloy-sol-types = { version = "1", default-features = false }
 alloy-primitives = { version = "1", default-features = false, features = ["native-keccak"] }
 # Software keccak for inputs the precompile cannot hash (src/main.rs).
 sha3 = { version = "0.11", default-features = false }
-# The L1 light client verifies BLS signatures with blst (via metis-protocol);
-# its default thread pool cannot spawn threads in the zkVM.
+# metis-protocol links blst for its L1 light client, which the guest does not
+# run; blst's default thread pool cannot be built for the zkVM.
 blst = { version = "0.3.17", features = ["no-threads"] }
 
 [profile.release]
@@ -36,7 +36,8 @@ k256 = { git = "https://github.com/ziren-patches/elliptic-curves", branch = "pat
 p256 = { git = "https://github.com/ziren-patches/elliptic-curves", branch = "patch-p256-0.13.2-ziren-v2.0.0" }
 alloy-primitives-v1-4-1 = { git = "https://github.com/ziren-patches/core.git", package = "alloy-primitives", branch = "patch-alloy-primitives-1.4.1-ziren-v2.0.0" }
 
-# LOCAL ONLY: `RangeReplay::resume` lives on felicityin/metis feat/range-resume.
+# LOCAL ONLY: `RangeReplay::resume` and `Finality` live on felicityin/metis
+# feat/range-resume.
 [patch."https://github.com/metisl2/metis"]
 metis-da-blob = { path = "../../../metis/crates/da-blob" }
 metis-protocol = { path = "../../../metis/crates/protocol" }

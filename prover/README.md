@@ -28,8 +28,7 @@ in-memory state (`docs/zkop/zk-metis-v5.md` §7.6–7.8).
 >   `acceptRange` yet.
 > - The history witness has not been fetched from a live Beacon node yet: it
 >   relies on the node serving `light_client/bootstrap` for the checkpoint's
->   block root. From Gloas on only a source's execution block is authenticated
->   (see the [aggregation guest](../guest/aggregation/README.md#l1-history)).
+>   block root.
 > - L1 is scanned only up to the `safe` (or `finalized`) block; there is no
 >   reorg rollback.
 
@@ -68,7 +67,7 @@ upgrading a program retires the old rows.
 | Data | From |
 | --- | --- |
 | Batches, publications, checkpoints, Accepted cursor | L1 execution RPC (`L1_RPC`) |
-| History witness | Checkpoint block: Beacon API `/eth/v1/beacon/headers/{slot}` and `/eth/v1/beacon/light_client/bootstrap/{root}`. Execution headers from the checkpoint's execution block down to the oldest L1 source: `L1_RPC` `eth_getBlockByHash`, `eth_getBlockByNumber`. Beacon header per source before Gloas: `/eth/v1/beacon/headers/{root}`. The registry's `network`, `instance`, `historyProfile`: `L1_RPC`. The aggregation check verifies every hash |
+| History witness | Checkpoint block: Beacon API `/eth/v1/beacon/headers/{slot}` and `/eth/v1/beacon/light_client/bootstrap/{root}`. Execution headers from the checkpoint's execution block down to the oldest L1 source: `L1_RPC` `eth_getBlockByHash`, `eth_getBlockByNumber`. Beacon header per source before Gloas: `/eth/v1/beacon/headers/{root}`. From Gloas on, the Beacon headers from the checkpoint down to the oldest source, by the same endpoint. The registry's `network`, `instance`, `historyProfile`: `L1_RPC`. The aggregation check verifies every hash |
 | Blobs | Beacon API (`L1_BEACON_RPC`) `/eth/v1/beacon/blobs/{root}`; every blob's KZG commitment is recomputed and must hash to the wanted versioned hash |
 | Records, witnesses, L1 History, published and pending L1 sources, Genesis files | Metis node (`METIS_RPC`): `metis_getReplayInput`, `metis_getReplayWitness`, `metis_getReplayConfig` |
 

@@ -69,7 +69,7 @@ impl Archive {
         let hash = |key: &str| -> Result<[u8; 32]> {
             Ok(serde_json::from_value::<B256>(c[key].clone())?.0)
         };
-        let initial = metis_protocol::l1::authenticate(
+        let initial = metis_protocol::l1::external(
             &self.json("authority.json")?,
             &self.json("evidence.json")?,
         )?;
@@ -87,7 +87,7 @@ impl Archive {
     pub fn genesis(&self) -> Result<Start> {
         Ok(Start::Genesis {
             head: self.genesis_head()?.as_ssz_bytes(),
-            evidence: self.text("evidence.json")?,
+            evidence: crate::bare_evidence(&self.json("evidence.json")?).to_string(),
         })
     }
 
@@ -100,6 +100,7 @@ impl Archive {
             serde_json::from_value(self.json("manifest.json")?)?,
             None,
             self.json("authority.json")?,
+            metis_protocol::l1::Finality::External,
             &self.json("evidence.json")?,
         )?;
         let mut last = None;
@@ -168,7 +169,10 @@ impl Archive {
             header,
             requests: vec![],
             release_code: vec![],
-            history: self.text(&format!("{h}.history.json")).ok(),
+            history: self
+                .json(&format!("{h}.history.json"))
+                .ok()
+                .map(|history| crate::bare_history(&history).to_string()),
         })
     }
 }

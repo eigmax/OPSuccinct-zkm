@@ -47,13 +47,13 @@ pub fn rollup_config(config: &ReplayConfig, settlement: &Settlement) -> Result<R
     })
 }
 
-/// The Genesis head, from the network's commitments and the L1 source its
-/// evidence authenticates.
+/// The Genesis head, from the network's commitments and the L1 source of its
+/// evidence.
 pub fn genesis_head(config: &ReplayConfig) -> Result<Head> {
     let c: serde_json::Value = serde_json::from_str(&config.commitments)?;
     let hash =
         |key: &str| -> Result<[u8; 32]> { Ok(serde_json::from_value::<B256>(c[key].clone())?.0) };
-    let initial = metis_protocol::l1::authenticate(
+    let initial = metis_protocol::l1::external(
         &serde_json::from_str(&config.authority)?,
         &serde_json::from_str(&config.evidence)?,
     )?;

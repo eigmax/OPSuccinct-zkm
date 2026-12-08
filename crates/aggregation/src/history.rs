@@ -29,19 +29,22 @@
 //!      block. One Beacon block of a chain has a given parent, so it is the
 //!      block that carried the payload.
 //!
+//! 5. From Gloas on, a fact's Beacon block is an ancestor of the checkpoint
+//!    block: Beacon headers hash-link the checkpoint block down to the oldest
+//!    such fact by `parent_root`, and the fact's root and slot are those of
+//!    one of them.
+//!
 //! No Beacon state is read: the witness is the checkpoint block's header and
 //! execution branch, the execution headers, one Beacon header per fact before
-//! Gloas, and the Beacon headers of that gap at the fork.
+//! Gloas, the Beacon headers of that gap at the fork, and the Beacon headers
+//! from the checkpoint down to the oldest fact from Gloas on.
 //!
-//! **From Gloas on, step 4 is not done.** A Gloas (EIP-7732) Beacon block
-//! carries a builder's bid, and Metis pairs it with the parent of the bid's
-//! block, so the execution chain no longer names the Beacon block of an
-//! execution block. For a fact at or after the range proofs' `gloasSlot`, only
-//! the execution block is authenticated; its slot and Beacon root are not.
-//! Neither reaches the L2 state: the L1Origin projection holds the execution
-//! number, time, hash and state root, and the fees come from the execution
-//! header. They identify and order the source in the CL state, under the
-//! Validator's signature.
+//! **Step 5 does not tie a Gloas Beacon block to its execution block.** A
+//! Gloas (EIP-7732) Beacon block carries a builder's bid, and Metis pairs it
+//! with the parent of the bid's block, so no execution header names it. The
+//! range guest checks that pairing: the fact's Beacon header proves the
+//! execution hash in its body (Metis `l1::external`). Here the Beacon block
+//! is shown to be finalized, and the execution block too.
 //!
 //! DRAFT: Metis defines the checkpoint ID (`HistoryRegistry.sol`) but no
 //! canonical History Facts encoding or digest. [`Fact::encode`] holds the
@@ -164,6 +167,10 @@ pub struct HistoryWitness {
     /// first. Empty unless a fact is of that last block and the payloads of
     /// the first Gloas slots are not in the chain.
     pub bridge: Vec<BeaconHeader>,
+    /// Beacon headers from the checkpoint block's parent down to the block of
+    /// the oldest fact from Gloas on, newest first. Empty if no such fact is
+    /// below the checkpoint block.
+    pub ancestors: Vec<BeaconHeader>,
 }
 
 /// The ID `HistoryRegistry.registerFinalizedCheckpoint` registers:
@@ -232,6 +239,21 @@ pub fn authenticate_history(
         expected = parent;
     }
 
+    // The Beacon chain below the checkpoint, from Gloas on: each block's
+    // root and slot.
+    let mut canon = Vec::with_capacity(witness.ancestors.len() + 1);
+    canon.push((block_root, head.slot));
+    let mut expected = B256::from(head.parent_root);
+    for header in &witness.ancestors {
+        ensure!(
+            header.root() == expected && header.slot >= gloas_slot,
+            "Beacon headers below the checkpoint do not hash-link"
+        );
+        canon.push((expected, header.slot));
+        expected = header.parent_root.into();
+    }
+    let mut on = 0;
+
     ensure!(!facts.is_empty(), "no history fact");
     // Newest fact first, as the chain runs: a later slot never has an earlier
     // execution block. Before Gloas it has a later one, since every Beacon
@@ -260,7 +282,13 @@ pub fn authenticate_history(
         );
         oldest = Some(at);
         if fact.slot >= gloas_slot {
-            // Only the execution block is authenticated (see the module).
+            while canon.get(on).is_some_and(|(root, _)| *root != fact.beacon) {
+                on += 1;
+            }
+            ensure!(
+                canon.get(on).is_some_and(|(_, slot)| *slot == fact.slot),
+                "fact's Beacon block is not in the checkpoint's history"
+            );
             continue;
         }
         let beacon = beacons.next().context("missing Beacon header")?;
@@ -295,6 +323,11 @@ pub fn authenticate_history(
     }
     ensure!(beacons.next().is_none(), "Beacon header without a fact");
     ensure!(bridge.next().is_none(), "Beacon header above no fact");
+    // `on` is the oldest fact from Gloas on, if there is one.
+    ensure!(
+        on + 1 == canon.len(),
+        "Beacon headers below the oldest fact"
+    );
     ensure!(
         oldest.is_some_and(|at| at + 1 == chain.len()),
         "execution headers below the oldest fact"

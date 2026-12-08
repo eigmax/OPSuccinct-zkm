@@ -346,6 +346,15 @@ impl SyntheticL1 {
                 .map(|slot| self.beacons[*slot as usize].clone())
                 .collect(),
             bridge: self.bridge(checkpoint, slots),
+            ancestors: slots.iter().find(|slot| **slot >= self.gloas).map_or(
+                Vec::new(),
+                |oldest| {
+                    (*oldest..checkpoint)
+                        .rev()
+                        .map(|slot| self.beacons[slot as usize].clone())
+                        .collect()
+                },
+            ),
         }
     }
 

@@ -1,7 +1,8 @@
 //! The witness the aggregation guest authenticates a settlement's History
 //! Facts with (`metis_aggregation::history`): a registered finalized
 //! checkpoint, the L1 execution headers from its execution block down to the
-//! oldest fact's, and the Beacon headers of the facts before Gloas.
+//! oldest fact's, the Beacon headers of the facts before Gloas, and the
+//! Beacon headers below the checkpoint down to the oldest fact from Gloas on.
 //!
 //! Nothing fetched here is trusted: the guest checks every hash, and the
 //! checkpoint's ID against the registered one. Only finalized L1 blocks are
@@ -125,7 +126,7 @@ pub async fn witness(
         headers.push(witness::execution_header_rlp(&block)?);
     }
 
-    // From Gloas on only a fact's execution block is authenticated.
+    // A fact from Gloas on needs no Beacon header of its own (see below).
     let mut beacons = Vec::new();
     for fact in decoded.iter().filter(|f| f.slot < gloas_slot) {
         beacons.push(header_by_root(beacon, fact.beacon).await?);
@@ -156,11 +157,30 @@ pub async fn witness(
             bridge.push(link);
         }
     }
+
+    // From Gloas on a fact's Beacon block is authenticated along the Beacon
+    // headers below the checkpoint block, down to the oldest such fact.
+    let mut ancestors = Vec::new();
+    if let Some(oldest) = decoded.iter().find(|f| f.slot >= gloas_slot) {
+        let mut root = finalized.header.root();
+        let mut parent = B256::from(finalized.header.parent_root);
+        while root != oldest.beacon {
+            let header = header_by_root(beacon, parent).await?;
+            ensure!(
+                header.slot >= oldest.slot,
+                "Beacon block of L1 source at slot {} is not in the checkpoint's history",
+                oldest.slot
+            );
+            (root, parent) = (parent, header.parent_root.into());
+            ancestors.push(header);
+        }
+    }
     Ok(HistoryWitness {
         checkpoint: finalized,
         headers,
         beacons,
         bridge,
+        ancestors,
     })
 }
 

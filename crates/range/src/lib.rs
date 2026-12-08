@@ -6,16 +6,20 @@
 //! commits [`RangePublicValues`]. The aggregation guest joins range proofs
 //! to each other and to the Batch's DA proof.
 //!
-//! Every replayed input is authenticated by the replay itself: records and
-//! witnesses against the signed parent head, L1 history with light-client
-//! evidence against the rollup configuration's authority. What the replay
-//! trusts is therefore exactly:
+//! Records and witnesses are authenticated by the replay itself, against the
+//! signed parent head. L1 sources are not: the replay runs with Metis
+//! `Finality::External`, which checks only that a source's fields are those
+//! of its execution header and that its finalized Beacon header proves that
+//! header's hash. No light client runs. What the replay trusts is therefore
+//! exactly:
 //!
 //! - the parent state, committed as `parent`;
 //! - the rollup configuration, committed as [`RollupConfig::hash`];
-//! - the L1 sources it authenticated with light-client evidence, committed as
-//!   History Facts (DRAFT, see [`fact`]), which the aggregation guest
-//!   authenticates again under a checkpoint registered on L1.
+//! - that the execution block of every L1 source it used is finalized
+//!   Ethereum history. The sources are committed as History Facts (DRAFT, see
+//!   [`fact`]), and the aggregation guest authenticates each under a
+//!   checkpoint registered on L1. A range proof is sound only together with
+//!   that check.
 //!
 //! `instance`, `profile` and `batch` are settlement context that the replay
 //! does not use. They are committed as given, and aggregation checks them
@@ -27,7 +31,11 @@ use metis_aggregation::{
     Fact, OutboxCheckpoint, RangePublicValues, StateAnchor, history_facts_digest,
 };
 use metis_execution_stf::replay::{GenesisIdentity, OutboxSchedule, RangeReplay, Resume};
-use metis_protocol::{bridge::Checkpoint, l1::Anchor, normal::Head};
+use metis_protocol::{
+    bridge::Checkpoint,
+    l1::{Anchor, Finality},
+    normal::Head,
+};
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
 use ssz::Decode;
@@ -245,8 +253,27 @@ pub fn replay_step(accumulator: B256, height: u64, record: &[u8]) -> Result<B256
     Ok(keccak256(step))
 }
 
-/// The History [`Fact`] of an L1 source authenticated with light-client
-/// evidence. DRAFT: Metis has not defined History Facts.
+/// The part of an L1 evidence the replay reads: the finalized light-client
+/// header and the execution header. A bootstrap, committee updates and
+/// signatures are for a light client, which the replay does not run.
+pub fn bare_evidence(evidence: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "light": {
+            "version": evidence["light"]["version"],
+            "data": { "finalized_header": evidence["light"]["data"]["finalized_header"] },
+        },
+        "header": evidence["header"],
+    })
+}
+
+/// [`bare_evidence`] of a History's evidence. The History's execution and
+/// Beacon ancestry are for the light client too.
+pub fn bare_history(history: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({ "Evidence": bare_evidence(&history["Evidence"]) })
+}
+
+/// The History [`Fact`] of an L1 source the replay used, whose finality the
+/// aggregation guest authenticates. DRAFT: Metis has not defined History Facts.
 /// Encoded facts order by slot.
 pub fn fact(source: &Anchor) -> Vec<u8> {
     Fact {
@@ -338,13 +365,21 @@ pub fn replay(input: &RangeInput) -> Result<RangeOutput> {
             );
             let evidence: serde_json::Value =
                 serde_json::from_str(evidence).context("Genesis evidence JSON")?;
-            RangeReplay::from_genesis(head, identity, schedule, authority, &evidence)?
+            RangeReplay::from_genesis(
+                head,
+                identity,
+                schedule,
+                authority,
+                Finality::External,
+                &evidence,
+            )?
         }
         Start::Resume(resume) => RangeReplay::resume(
             identity,
             config.execution_genesis,
             schedule,
             authority,
+            Finality::External,
             Resume {
                 parent_header: &resume.parent_header,
                 outbox: resume.outbox.map(|c| Checkpoint {

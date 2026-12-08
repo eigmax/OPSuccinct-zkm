@@ -126,11 +126,39 @@ fn history_of(
             );
         }
     }
+    // Beacon headers from the checkpoint block's parent down to the oldest
+    // fact from Gloas on.
+    let known: Vec<_> = evidence
+        .iter()
+        .flat_map(|e| {
+            std::iter::once(&finalized(e)["beacon"])
+                .chain(e["Beacon"].as_array().into_iter().flatten())
+        })
+        .map(|h| witness::beacon_header(h).unwrap())
+        .collect();
+    let mut ancestors = Vec::new();
+    let oldest = facts
+        .iter()
+        .map(|f| Fact::decode(f).unwrap())
+        .find(|f| f.slot >= gloas_slot);
+    if let Some(oldest) = oldest {
+        let mut root = B256::from(checkpoint.header.root());
+        let mut parent = B256::from(checkpoint.header.parent_root);
+        while root != oldest.beacon {
+            let header = known
+                .iter()
+                .find(|h| h.root() == parent)
+                .expect("a Beacon header of the archive");
+            (root, parent) = (parent, header.parent_root.into());
+            ancestors.push(header.clone());
+        }
+    }
     Ok(HistoryWitness {
         checkpoint,
         headers,
         beacons,
         bridge: Vec::new(),
+        ancestors,
     })
 }
 
@@ -146,6 +174,49 @@ fn whole() -> &'static RangeOutput {
     WHOLE.get_or_init(|| {
         replay(&input(archive().genesis().unwrap(), 1..=LAST, a0().unwrap()).unwrap()).unwrap()
     })
+}
+
+/// The replay runs no light client: it reads a source's finalized header and
+/// execution header only, and still binds the source's fields to that
+/// execution header.
+#[test]
+fn sources_bound_to_execution_headers() -> Result<()> {
+    let a = archive();
+    let run = |change: &dyn Fn(&mut serde_json::Value)| -> Result<RangeOutput> {
+        let mut evidence =
+            metis_range::bare_evidence(&serde_json::from_slice(a.read("evidence.json")?)?);
+        assert!(evidence["bootstrap"].is_null() && evidence["updates"].is_null());
+        change(&mut evidence);
+        let start = Start::Genesis {
+            head: ssz::Encode::as_ssz_bytes(&a.genesis_head()?),
+            evidence: evidence.to_string(),
+        };
+        replay(&input(start, 1..=1, a0()?)?)
+    };
+    let honest = run(&|_| {})?;
+    for field in [
+        "stateRoot",
+        "number",
+        "timestamp",
+        "baseFeePerGas",
+        "excessBlobGas",
+    ] {
+        assert!(
+            run(&|e| e["header"][field] = "0x11".into()).is_err(),
+            "accepted a changed {field}"
+        );
+    }
+    // Whether the source is finalized history is not the replay's to tell:
+    // another Beacon header over the same body is replayed, and committed as
+    // another fact, which aggregation rejects under the checkpoint
+    // (`facts_authenticate_under_a_checkpoint`).
+    let other = run(&|e| {
+        e["light"]["data"]["finalized_header"]["beacon"]["state_root"] =
+            format!("{}", B256::repeat_byte(9)).into()
+    })?;
+    assert_ne!(other.facts[0], honest.facts[0]);
+    assert_eq!(other.facts[0][40..], honest.facts[0][40..]);
+    Ok(())
 }
 
 /// One range over the whole Batch ends at the archive head, and its
@@ -397,13 +468,24 @@ fn gloas_facts_authenticate() -> Result<()> {
         changed[i][71] ^= 1;
         rejects(&full, &changed, GLOAS, "execution hash");
     }
-    // The Fulu fact is bound to its Beacon block, the Gloas facts are not.
-    let mut changed = facts.clone();
-    changed[0][39] ^= 1;
-    rejects(&full, &changed, GLOAS, "Fulu Beacon root");
-    let mut changed = facts.clone();
-    changed[2][39] ^= 1;
-    authenticate_history(&full, &refs(&changed), GLOAS)?;
+    // Every fact is bound to its Beacon block and slot: the Gloas facts along
+    // the 32 Beacon headers of slots 223 to 192 below the checkpoint.
+    assert_eq!(full.ancestors.len(), 32);
+    for i in 0..facts.len() {
+        for byte in [7, 39] {
+            let mut changed = facts.clone();
+            changed[i][byte] ^= 1;
+            rejects(&full, &changed, GLOAS, "slot or Beacon root");
+        }
+    }
+    let mut w = full.clone();
+    w.ancestors.pop();
+    rejects(
+        &w,
+        facts,
+        GLOAS,
+        "Beacon headers short of the oldest Gloas fact",
+    );
 
     // The fork boundary: the Fulu block of slot 191 carries the last payload
     // before Gloas, execution block 191. It is not a source of the replay, so
@@ -428,6 +510,7 @@ fn gloas_facts_authenticate() -> Result<()> {
     let mut later = full.clone();
     later.headers.truncate(33);
     later.beacons = vec![block.clone()];
+    later.ancestors.clear();
     authenticate_history(&later, &refs(&last), GLOAS)?;
     // Not the Fulu block before it.
     let before = witness::beacon_header(&first[1]["Beacon"][1])?;

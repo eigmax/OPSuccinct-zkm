@@ -2,7 +2,8 @@
 //! consistent settlement of `batches` Batches with `ranges` range proofs each,
 //! whose L1 facts lie in `l1_blocks` L1 blocks below the history checkpoint,
 //! checks that it commits the same public values as `metis_aggregation::aggregate`,
-//! and reports the cycle count.
+//! and reports the cycle count. An optional first Gloas slot of that L1
+//! (at least 1) puts the facts from it on under Gloas.
 //!
 //! Sub-proofs are not verified (deferred proof verification is off), so this
 //! measures the aggregation checks only, not recursive verification.
@@ -44,15 +45,16 @@ fn anchor(height: u64) -> StateAnchor {
 }
 
 /// `batches` Batches of 30 heights, each split into `ranges` range proofs.
-/// The history checkpoint is the last of `l1_blocks` L1 blocks.
-fn input(batches: u64, ranges: u64, l1_blocks: u64) -> AggregationInput {
+/// The history checkpoint is the last of `l1_blocks` L1 blocks, and `gloas`
+/// the first Gloas slot.
+fn input(batches: u64, ranges: u64, l1_blocks: u64, gloas: u64) -> AggregationInput {
     const SIZE: u64 = 30;
     let mut input = AggregationInput {
         da_vkey: [1; 8],
         range_vkey: [2; 8],
         ..Default::default()
     };
-    let l1 = SyntheticL1::new(l1_blocks);
+    let l1 = SyntheticL1::with_gloas(l1_blocks, gloas);
     // Every range starts from the source of slot 0 and switches to its own,
     // the sources spread over the L1 blocks below the checkpoint.
     let step = (l1_blocks - 2) / (batches * ranges);
@@ -97,7 +99,7 @@ fn input(batches: u64, ranges: u64, l1_blocks: u64) -> AggregationInput {
                     accumulatorBefore: before,
                     accumulatorAfter: after,
                     historyFactsDigest: history_facts_digest(&facts),
-                    gloasSlot: u64::MAX,
+                    gloasSlot: gloas,
                     parent: anchor(s - 1),
                     post: anchor(e),
                 }
@@ -120,6 +122,7 @@ fn main() -> anyhow::Result<()> {
     let batches = args.next().map_or(Ok(2), |a| a.parse())?;
     let ranges = args.next().map_or(Ok(4), |a| a.parse())?;
     let l1_blocks = args.next().map_or(Ok(400), |a| a.parse())?;
+    let gloas = args.next().map_or(Ok(u64::MAX), |a| a.parse())?;
     anyhow::ensure!(
         batches > 0 && (1..=30).contains(&ranges),
         "1 <= ranges <= 30"
@@ -130,7 +133,7 @@ fn main() -> anyhow::Result<()> {
     );
     let elf = std::fs::read(&elf_path)?;
 
-    let input = input(batches, ranges, l1_blocks);
+    let input = input(batches, ranges, l1_blocks, gloas);
     let expected = aggregate(&input, |_, _| {})?;
 
     let context = ZKMContext::builder()

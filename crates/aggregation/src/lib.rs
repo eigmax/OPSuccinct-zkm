@@ -25,7 +25,7 @@
 //!   `historyCheckpointID` (see [`history`]).
 //!
 //! The History Facts encoding and digest are drafts: Metis has not defined
-//! them. From Gloas on only a fact's execution block is authenticated.
+//! them.
 use alloy_primitives::{B256, keccak256};
 use alloy_sol_types::{SolValue, sol};
 use anyhow::{Result, anyhow, ensure};

@@ -9,8 +9,8 @@ checks that they join up, and commits the `SettlementProofValues` that Metis
 >
 > - The History Facts encoding and digest are drafts: Metis defines the
 >   checkpoint ID (`HistoryRegistry.sol`) but no canonical facts encoding.
-> - From Gloas on, only the execution block of an L1 source is authenticated,
->   not its slot and Beacon root (see [L1 history](#l1-history)).
+> - From Gloas on, that a source's Beacon block builds on its execution block
+>   is checked by the range guest, not here (see [L1 history](#l1-history)).
 > - It reads no Beacon state and follows the execution chain instead, so it
 >   does not open each fact in the checkpoint's Beacon state.
 
@@ -90,26 +90,28 @@ chain:
    - its `parent_root` is the `parentBeaconBlockRoot` of the execution block
      itself.
 
+5. From Gloas on, a fact's Beacon root and slot must be those of an ancestor
+   of the checkpoint block: Beacon headers hash-link the checkpoint block down
+   to the oldest such fact by `parent_root`.
+
 Two facts of one slot are rejected. No Beacon state is needed: the witness is
 the checkpoint block's header and execution branch, the execution headers, one
-Beacon header per fact before Gloas and the Beacon headers of that gap.
+Beacon header per fact before Gloas, the Beacon headers of that gap, and the
+Beacon headers below the checkpoint down to the oldest fact from Gloas on.
 
-### What a Gloas fact is authenticated for
+### A fact from Gloas on
 
-Step 4 is not done for a fact at or after `gloasSlot`: only its execution
-block is authenticated, as a finalized block of the checkpoint's chain. Its
-slot and Beacon root are not.
-
-That covers everything a source gives the L2 state. The L1Origin projection
-holds the execution number, time, hash and state root, and the DA fees come
-from the execution header's fee fields, which the replay checks the source
-against. The slot and Beacon root are used only to identify the source in the
-CL state (`Anchor::value_root`, under the Validator's signature) and to order
-sources when the replay's light client authenticates a successor.
+A Gloas Beacon block carries a bid, and its source's execution block is the
+one the block builds on. No execution header names that Beacon block, so step
+4 cannot be done. Step 5 shows that the Beacon block is finalized, and step 3
+that the execution block is. That the first builds on the second is checked
+by the range guest: a source's Beacon header must prove the execution hash in
+its body (Metis `l1::external`).
 
 Cost in the Ziren executor: about 12,000 cycles per execution header of real
 size (about 620 bytes), so about 5 million for 400 L1 blocks below the
-checkpoint and 90 million for a day of them (7,500).
+checkpoint and 90 million for a day of them (7,500). From Gloas on, about
+9,600 more per Beacon header, one per slot: 10 million and 163 million.
 
 ## Output
 

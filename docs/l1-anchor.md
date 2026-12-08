@@ -5,19 +5,25 @@ Every Metis block names one finalized Ethereum block as its L1 source, the
 contracts read both come from it. A settlement proof must therefore show that
 each anchor it used is real, finalized Ethereum history.
 
-A settlement proof authenticates each anchor twice, from two trust roots:
+A settlement proof does it in two parts, and runs no light client:
 
-| | Where | Trust root | What it shows |
-| --- | --- | --- | --- |
-| Light client | Range guest, inside the Metis replay | The authority in the rollup configuration: a trusted checkpoint and the sync committees that follow from it | The anchor is finalized, its fields match its execution header, and it descends from the previous anchor |
-| History checkpoint | Aggregation guest | A finalized Beacon block that `HistoryRegistry` registered on L1 from EIP-4788 | The anchor's execution block is an ancestor of the checkpoint's; before Gloas, also that its Beacon block is the one carrying it |
+| | Where | What it shows |
+| --- | --- | --- |
+| Fields | Range guest, inside the Metis replay | The anchor's number, state root, time and fees are those of its execution header, and its finalized Beacon header proves that header's hash |
+| Finality | Aggregation guest | The anchor's execution block is an ancestor of the one a registered checkpoint proves, and its Beacon block an ancestor of the checkpoint block |
 
-The first is Metis code that OPSuccinct calls unchanged. The second is this
-repository's, and the rest of this page describes it. Code:
+The trust root is the checkpoint: a finalized Beacon block that
+`HistoryRegistry` registered on L1 from EIP-4788. A range proof alone does not
+show that its anchors are finalized. It is sound only inside a settlement
+proof, where the aggregation guest authenticates every anchor it committed.
+
+The first part is Metis code, run with `Finality::External`
+([Without the light client](#without-the-light-client)). The second is this
+repository's, and most of this page describes it. Code:
 [`crates/aggregation/src/history.rs`](../crates/aggregation/src/history.rs).
 
-The second authentication reads no Beacon state. It follows the execution
-chain instead. [Why the execution chain](#why-the-execution-chain) gives the
+The finality part reads no Beacon state. It follows the execution chain
+instead. [Why the execution chain](#why-the-execution-chain) gives the
 reasons and [Limits](#limits) what it costs.
 
 ## Why the execution chain
@@ -29,8 +35,7 @@ under it in two ways:
 | --- | --- | --- |
 | How | Open the anchor's block root in the checkpoint state's `block_roots`, or in `historical_summaries` for one older than about 27 hours, then open the execution hash in that block | Open one execution hash in the checkpoint block, then follow `parentHash` down to the anchor |
 | Prover needs | Merkle proofs into the Beacon state of the checkpoint, and for an old anchor into the state or blocks of its period | Block headers only |
-| From Gloas on | Proves the anchor's Beacon block and its execution block | Proves the execution block only |
-| Proof work | Two short branches per anchor | One execution header per L1 block down to the oldest anchor |
+| Proof work | Two short branches per anchor | One execution header per L1 block down to the oldest anchor, and from Gloas on one Beacon header per slot |
 
 The execution chain was chosen so that the prover never reads Beacon state.
 
@@ -48,8 +53,7 @@ the light-client API has. This also holds however long after its Batches a
 settlement is proven, and under whatever checkpoint is registered by then.
 
 The price is the proof work, which grows with the distance from the checkpoint
-to the oldest anchor (see [Witness and cost](#witness-and-cost)), and the
-weaker guarantee from Gloas on (see [From Gloas on](#from-gloas-on)).
+to the oldest anchor (see [Witness and cost](#witness-and-cost)).
 
 ## An anchor
 
@@ -73,7 +77,7 @@ published anchor when a NORMAL block succeeds.
 ## From the replay to the contract
 
 ```text
-range guest        replays heights; the light client authenticates each new anchor
+range guest        replays heights; checks each new anchor against its execution header
                    -> Facts: one per anchor used, and gloasSlot
 aggregation guest  merges the Facts of all range proofs
                    authenticates each under one checkpoint
@@ -130,7 +134,9 @@ The witness (`HistoryWitness`), none of it trusted:
   execution block;
 - the Beacon header of every fact before Gloas;
 - at the fork, the Beacon headers of Gloas blocks above the last block before
-  Gloas (step 5).
+  Gloas (step 5);
+- the Beacon headers from the checkpoint block's parent down to the oldest
+  fact from Gloas on (step 6).
 
 The **checkpoint L1 block** is the execution block the checkpoint block
 proves: its own payload before Gloas, the parent of its bid's block from Gloas
@@ -172,13 +178,26 @@ The checks:
    and gives its `parent_root` as the next, until the fact's Beacon root is
    reached. The second check keeps this from reaching any older block.
 
+6. **Each fact's Beacon block, from Gloas on.** Beacon headers must
+   hash-link from the checkpoint block's `parent_root` down to the oldest such
+   fact, each a Gloas block. The fact's Beacon root and slot must be those of
+   the checkpoint block or of one of these headers, in order. No header may
+   be left below the oldest fact.
+
 Two facts of one slot are rejected.
 
 ## What this proves
 
-For every anchor, before or after Gloas: its execution block is a block of the
-chain that ends at the checkpoint L1 block. That block is in a finalized
-Beacon block that L1 itself vouched for, so every ancestor of it is finalized.
+For every anchor, before or after Gloas:
+
+- **Its execution block is finalized.** It is a block of the chain that ends
+  at the checkpoint L1 block. That block is in a finalized Beacon block that
+  L1 itself vouched for, so every ancestor of it is finalized.
+- **Its Beacon block is finalized.** It is the checkpoint block or an ancestor
+  of it, with the anchor's slot.
+- **The two belong together.** Before Gloas the Beacon block is the one that
+  carried the execution block (step 5). From Gloas on it is a block that
+  builds on it (see below).
 
 The execution block hash commits to the whole execution header. The replay
 checks the anchor's number, state root, time and fees against that header, so
@@ -189,38 +208,29 @@ everything an anchor gives the L2 state is authenticated:
   authentication version;
 - the DA price comes from the base fee and blob fee.
 
-Before Gloas the proof also shows that the anchor's slot and Beacon root are
-those of the Beacon block carrying that execution block.
+The slot and Beacon root give the anchor its identity in the CL state
+(`Anchor::value_root`) and order successive anchors. With both finalized, a
+settled state cannot hold an anchor that a node's light client would reject
+as not finalized.
 
 ### From Gloas on
 
-Step 5 is not done for a fact at or after `gloasSlot`. A Gloas anchor's
-execution block is not the payload of its Beacon block but the one the block
-builds on, and several Beacon blocks can build on the same one when payloads
-are withheld. No execution header then names the Beacon block of a Gloas
-anchor.
+A Gloas anchor's execution block is not the payload of its Beacon block but
+the one the block builds on, and several Beacon blocks can build on the same
+one when payloads are withheld. No execution header names the Beacon block of
+a Gloas anchor, so step 5 cannot be done for it.
 
-A Gloas anchor's slot and Beacon root are therefore **not** authenticated by
-the aggregation guest. A proof with a wrong Beacon root in a Gloas fact is
-accepted, as long as the execution block is right.
+Step 6 takes its place for finality: the Beacon block is reached from the
+checkpoint block along Beacon headers. That costs one Beacon header per slot
+down to the oldest Gloas anchor, where a Fulu anchor costs one header in all.
 
-Neither field reaches the L2 state: they are in neither the L1Origin
-projection nor the fees, and the L2 header's `parent_beacon_block_root` is the
-parent Metis BlockID, not an L1 root. Metis uses them in two places:
-
-- the anchor's identity in the CL state (`Anchor::value_root`), which the
-  Validator signs as the publication plan;
-- the ordering and Beacon ancestry checks of the replay's light client.
-
-While the light client runs in the replay, it still authenticates both
-fields. They become unauthenticated in the proof only if that light client is
-removed (see below).
+The pairing is not checked by the aggregation guest. The range guest checks
+it: the anchor's Beacon header must prove the execution hash in its body, as
+the parent of its bid's block. The header that hashes to the authenticated
+Beacon root is unique, so the two checks are about the same block.
 
 ## Limits
 
-- **No Beacon/Execution association from Gloas on.** Proving it would need
-  each anchor opened in the checkpoint's Beacon state. Whether Metis accepts
-  the execution-only authentication is open.
 - **Draft encodings.** The fact encoding and digest are not Metis's.
 - **The checkpoint must cover the anchors.** Its executed block must be at or
   above every fact's. The prover waits for a later registered checkpoint
@@ -230,20 +240,45 @@ removed (see below).
   `parentBeaconBlockRoot` is the parent of the Beacon block that committed it
   holds for all 160 execution headers of that vector, before and after the
   fork, but has not been seen with a withheld payload.
-- **The chain grows with the backlog.** The headers run from the checkpoint
-  down to the oldest anchor of the settlement.
+- **The chains grow with the backlog.** The execution headers run from the
+  checkpoint down to the oldest anchor of the settlement, and the Beacon
+  headers down to the oldest Gloas one.
 
-## The light client is still there
+## Without the light client
 
-The replay's light client (`metis_protocol::l1::successor`) verifies
-sync-committee signatures for every new anchor, about 4.24 billion cycles
-each. With the checkpoint authentication in place it is the weaker of the two
-trust roots and no longer needed for security, but it is part of Metis
-`RangeReplay::advance` and cannot be switched off from here.
+A Metis node authenticates an anchor with a light client
+(`metis_protocol::l1::authenticate`): sync-committee signatures from a trusted
+checkpoint in the authority, a finality branch, and hash paths from the
+previous anchor. In the Ziren executor that is about 4.24 billion cycles per
+anchor, nearly all of a range proof.
 
-Removing it needs a replay mode in Metis that takes a new anchor as a fact to
-be authenticated outside. Such a mode must keep the check of the anchor's
-fields against the execution header: nothing else binds the fees to it.
+The range guest does not run it. It calls the Metis replay with
+`Finality::External`, which keeps two checks of an anchor's evidence:
+
+- the finalized Beacon header's body proves the execution header's hash;
+- the anchor's number, state root, time and fees are those of that execution
+  header, and its time fits the slot.
+
+The second one matters: nothing else binds the fees and the L1 state root to
+the execution block the aggregation guest authenticates.
+
+It drops the signatures, the trusted checkpoint and the hash paths from the
+previous anchor. A new anchor must still have a later slot and a higher
+execution number than the published one. That every anchor is finalized, and
+that they lie on one chain, is what the aggregation guest shows.
+
+The evidence a range needs shrinks with it: the finalized light-client header
+and the execution header (`metis_range::bare_evidence`). No bootstrap,
+committee update or signature is read.
+
+On Metis `source-history`, in the Ziren executor:
+
+| Range | With the light client | Without |
+| --- | --- | --- |
+| 1..=5 from Genesis | 13.5B cycles | 0.74B |
+| 4..=5 resumed after 3 | 4.41B | 0.17B |
+
+`Finality` is not in Metis yet (see the [range guest](../guest/range/)).
 
 ## Witness and cost
 
@@ -256,7 +291,7 @@ The prover service builds the witness
 | Checkpoint epoch and slot | The indexed `CheckpointRegistered` event |
 | Checkpoint Beacon header, checkpoint L1 block hash and its branch | Beacon API `/eth/v1/beacon/headers/{slot}`, then `/eth/v1/beacon/light_client/bootstrap/{root}` |
 | Execution headers | L1 RPC `eth_getBlockByHash`, `eth_getBlockByNumber` |
-| Beacon header of a fact, and of the blocks above it at the fork | Beacon API `/eth/v1/beacon/headers/{root}` |
+| Beacon header of a fact before Gloas, of the blocks above it at the fork, and of every block from the checkpoint down to the oldest fact from Gloas on | Beacon API `/eth/v1/beacon/headers/{root}` |
 
 A Fulu light-client header holds the execution payload header and a branch
 from the payload to the body. The host extends it with the siblings inside the
@@ -269,13 +304,16 @@ run against a live Beacon node yet.
 In the Ziren executor the authentication costs about 12,000 cycles per
 execution header of real size (about 620 bytes): about 5 million for 400 L1
 blocks below the checkpoint, about 90 million for a day of them (7,500).
+From Gloas on a Beacon header per slot adds about 9,600 cycles: about 10
+million and 163 million for the same distances.
 
 ## Tests
 
 | Test | Data | Shows |
 | --- | --- | --- |
 | `facts_authenticate_under_a_checkpoint` (`crates/range`) | Metis `source-history`: Fulu anchors at slots 64, 96 and 128, 65 execution headers | The facts of a real replay authenticate; a changed fact, header chain or branch does not |
-| `gloas_facts_authenticate` (`crates/range`) | Metis `gloas-history`: Gloas from slot 192, anchors at slots 64, 192 and 224, 160 execution headers | The Gloas checkpoint of slot 224 proves execution block 223, the parent in `bid.json`, and not the bid's block; Gloas facts are bound to their execution block only; the last block before Gloas (slot 191) authenticates under the first Gloas checkpoint and under a later one, and the block before it does not pass for it |
-| `history_is_authenticated`, `gloas_history` (`crates/aggregation`) | A made-up L1 | Every rejection case, the fork boundary, shared execution blocks |
+| `gloas_facts_authenticate` (`crates/range`) | Metis `gloas-history`: Gloas from slot 192, anchors at slots 64, 192 and 224, 160 execution headers | The Gloas checkpoint of slot 224 proves execution block 223, the parent in `bid.json`, and not the bid's block; Gloas facts are bound to their slot and Beacon block along the 32 Beacon headers below it; the last block before Gloas (slot 191) authenticates under the first Gloas checkpoint and under a later one, and the block before it does not pass for it |
+| `history_is_authenticated`, `gloas_history` (`crates/aggregation`) | A made-up L1 | Every rejection case, the fork boundary, shared execution blocks, tampered Beacon ancestors |
 | `withheld_payloads` (`crates/aggregation`) | A made-up L1 whose Gloas slots withhold payloads | Anchors that share an execution block, checkpoints on withheld slots, and the last block before Gloas when the first Gloas slots withhold: accepted with the Beacon headers in between, rejected without them or for an older block |
+| `sources_bound_to_execution_headers` (`crates/range`) | Metis `source-history`, evidence stripped to the two headers | The replay rejects an anchor whose number, state root, time or fees differ from its execution header; another Beacon header over the same body is replayed and committed as another fact, which aggregation rejects |
 | `checkpoint_id_vector` (`crates/aggregation`) | A checkpoint a Metis devnet registered | The ID derivation |

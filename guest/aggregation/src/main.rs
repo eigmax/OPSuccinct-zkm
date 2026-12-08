@@ -6,8 +6,7 @@
 //!
 //! Output: `abi.encode(SettlementPublicValues)`.
 //!
-//! Not production-ready: the History Facts encoding is a draft, and from Gloas
-//! on only a source's execution block is authenticated
+//! Not production-ready: the History Facts encoding is a draft
 //! (`metis_aggregation::history`).
 #![no_main]
 zkm_zkvm::entrypoint!(main);
