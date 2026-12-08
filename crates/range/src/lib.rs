@@ -1,5 +1,4 @@
-//! Inputs, replay and public values of the Metis range guest
-//! (`docs/zkop/zk-metis-v5.md` §7.3).
+//! Inputs, replay and public values of the Metis range guest.
 //!
 //! A range proof replays the records of consecutive heights of one Batch with
 //! Metis `RangeReplay`, either from Genesis or from an accepted parent, and

@@ -1,7 +1,7 @@
 # Metis range guest
 
 Ziren proof that replaying the records of consecutive heights of one Batch,
-from an accepted state, gives a post-state (`docs/zkop/zk-metis-v5.md` §7.3).
+from an accepted state, gives a post-state.
 It runs the Metis state transition (`metis-execution-stf` `RangeReplay`): the
 consensus transition with its signatures, the EVM execution of NORMAL blocks,
 and the L1 source updates. It commits `RangePublicValues` for the

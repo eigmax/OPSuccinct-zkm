@@ -4,7 +4,7 @@
 //! 1. Index new L1 events (Batches, publications, checkpoints).
 //! 2. Read the Accepted cursor; cancel requests it has settled.
 //! 3. Plan the frontier: contiguous registered Batches from the cursor whose
-//!    blobs are fully published (Metis v5 §7.6), at most the settlement cap.
+//!    blobs are fully published, at most the settlement cap.
 //! 4. Ask for a DA proof per frontier Batch and state proofs over its heights.
 //! 5. When enough leading Batches are proven, ask for an aggregation proof.
 //! 6. Start queued requests while proving slots are free.
@@ -775,7 +775,7 @@ async fn da_stdin(ctx: &Shared, request: &Request) -> Result<ZKMStdin> {
         block_id_domain: BLOCK_ID_DOMAIN.0,
         blobs,
     };
-    // Admission (Metis v5 §7.6): the Batch must verify natively before proving.
+    // Admission: the Batch must verify natively before proving.
     metis_da::verify(&input).context("Batch rejected by the native DA check")?;
     let mut stdin = ZKMStdin::new();
     stdin.write(&input.settlement_instance);

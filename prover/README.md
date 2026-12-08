@@ -4,7 +4,7 @@ Watches Metis `L1Settlement`, proves Batches with the [DA](../guest/da/),
 [range](../guest/range/) and [aggregation](../guest/aggregation/) guests and
 settles them with `acceptRange`. A Postgres `requests` table is the state machine, and every
 loop iteration derives from L1 what is still missing, so a restart needs no
-in-memory state (`docs/zkop/zk-metis-v5.md` §7.6–7.8).
+in-memory state.
 
 > **Not production-ready.**
 >

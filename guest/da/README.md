@@ -1,7 +1,7 @@
 # Metis DA guest
 
 One Ziren proof per Metis Batch, independent of how the Batch is split into
-range proofs (`docs/zkop/zk-metis-v5.md` §7.1). It proves that the Batch's blobs
+range proofs. It proves that the Batch's blobs
 are the blobs its Manifest's versioned hashes commit to, and that they decode to
 exactly the ReplayRecords the Manifest commits to.
 

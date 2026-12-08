@@ -1,6 +1,6 @@
 # Metis aggregation guest
 
-One Ziren proof per settlement (`docs/zkop/zk-metis-v5.md` §7.4). It verifies
+One Ziren proof per settlement. It verifies
 the DA proofs of m >= 1 contiguous Batches and the range proofs covering them,
 checks that they join up and that every Batch is registered and published in
 the settlement's storage, and commits the `SettlementProofValues` that Metis

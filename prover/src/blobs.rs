@@ -1,4 +1,4 @@
-//! Blob download from a beacon node (Metis v5 §7.6 "下载 blob"). A blob is
+//! Blob download from a beacon node. A blob is
 //! accepted only if its KZG commitment hashes to the wanted versioned hash,
 //! so the beacon node is not trusted.
 use crate::db::Publication;

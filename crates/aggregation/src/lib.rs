@@ -1,8 +1,7 @@
 //! The Metis aggregation guest: joins the DA proofs of m >= 1 contiguous
 //! Batches and the range proofs covering them into one settlement proof whose
 //! public values are `abi.encode(SettlementPublicValues)`, the bytes Metis
-//! `L1Settlement.acceptRange` verifies the proof over (`proofPublicValues`)
-//! (`docs/zkop/zk-metis-v5.md` §7.4).
+//! `L1Settlement.acceptRange` verifies the proof over (`proofPublicValues`).
 //!
 //! It checks:
 //!
@@ -159,15 +158,15 @@ pub struct AggregationInput {
     pub publications: PublicationWitness,
 }
 
-/// Fold tags of `L1Settlement.acceptRange` (metis `SettlementRange.sol`).
+/// Fold tags of a settlement's `batch` and `replay` (metis `SettlementRange.sol`).
 pub const BATCHES_TAG: &[u8] = b"METIS_BATCHES_V1";
 pub const REPLAYS_TAG: &[u8] = b"METIS_REPLAYS_V1";
 
 /// Domain of [`history_facts_digest`].
 pub const HISTORY_FACTS_TAG: &[u8] = b"METIS_HISTORY_FACTS_V1";
 
-/// Commitment to the ordered per-Batch values of one settlement, as
-/// `L1Settlement.acceptRange` computes `batch` and `replay`: the
+/// Commitment to the ordered per-Batch values of one settlement, the
+/// `batch` and `replay` of its claim: the
 /// first value itself, then `keccak256(abi.encode(keccak256(tag), previous, next))`.
 /// Same as metis `chainDigest` and `metis_da_blob::settlement::chain_digest`.
 pub fn chain_digest(tag: &[u8], values: &[B256]) -> Option<B256> {

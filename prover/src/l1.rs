@@ -1,5 +1,5 @@
-//! Index of the L1 events the service needs (Metis v5 §7.7, without a
-//! separate index service): registered Batches, their blob publications and
+//! Index of the L1 events the service needs, without a
+//! separate index service: registered Batches, their blob publications and
 //! history checkpoints. Only blocks up to the configured tag are scanned, so
 //! with `safe` or `finalized` a reorg never removes an indexed event.
 use crate::{
@@ -147,7 +147,7 @@ impl Indexer {
 }
 
 /// Pick publications that cover the Batch's blobs exactly once, in order:
-/// `publicationLengths` for `acceptRange` (Metis v5 §7.6). Returns the chosen
+/// the partition the aggregation proof authenticates. Returns the chosen
 /// publications, or None while no exact cover exists. Searches all choices,
 /// so a publication that leads to a dead end does not hide a valid cover.
 pub fn cover(
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn covers_the_blobs_exactly_once() {
-        // Metis v5 §7.6: p1 covers 0..6, p2 6..8, p3 4..8 overlaps p1.
+        // p1 covers 0..6, p2 6..8, p3 4..8 overlaps p1.
         let hashes: Vec<B256> = (1..=8u8).map(B256::repeat_byte).collect();
         let p1 = publication(0, &[1, 2, 3, 4, 5, 6]);
         let p2 = publication(6, &[7, 8]);

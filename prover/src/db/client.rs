@@ -209,7 +209,7 @@ impl Db {
     }
 
     /// Registered Batches that start at `start` and extend `parent_block_id`,
-    /// fewest blobs first (Metis v5 §7.6).
+    /// fewest blobs first.
     pub async fn batches_at(&self, start: u64, parent_block_id: B256) -> Result<Vec<Batch>> {
         Ok(sqlx::query_as(
             "SELECT batch_id, manifest, start_height, end_height, parent_block_id, last_block_id, blob_count
