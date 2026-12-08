@@ -164,7 +164,7 @@ pub const BATCHES_TAG: &[u8] = b"METIS_BATCHES_V1";
 pub const REPLAYS_TAG: &[u8] = b"METIS_REPLAYS_V1";
 
 /// Draft domain of [`history_facts_digest`], until Metis defines History Facts.
-pub const HISTORY_FACTS_TAG: &[u8] = b"OPSUCCINCT_METIS_HISTORY_FACTS_DRAFT";
+pub const HISTORY_FACTS_TAG: &[u8] = b"METIS_HISTORY_FACTS_DRAFT";
 
 /// Commitment to the ordered per-Batch values of one settlement, as
 /// `L1Settlement.acceptRange` computes `batch` and `replay`: the

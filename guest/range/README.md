@@ -67,7 +67,7 @@ its L1 sources, and it commits each of them.
 | --- | --- |
 | `network` | Metis network instance ID of the configuration |
 | `instance`, `profile`, `batch` | Settlement instance, settlement profile and BatchID, as given. Aggregation checks them against the Batch's DA proof |
-| `rollupConfigHash` | `keccak256(abi.encode(keccak256("OPSUCCINCT_METIS_ROLLUP_CONFIG_DRAFT"), instance, chainId, executionProfile, upgrades[0], upgrades[1], executionGenesis, hasOutbox, outboxInitial, hasSuccessor, successorHeight, successorDomain, keccak256(authority JSON)))` (draft) |
+| `rollupConfigHash` | `keccak256(abi.encode(keccak256("METIS_ROLLUP_CONFIG_DRAFT"), instance, chainId, executionProfile, upgrades[0], upgrades[1], executionGenesis, hasOutbox, outboxInitial, hasSuccessor, successorHeight, successorDomain, keccak256(authority JSON)))` (draft) |
 | `startHeight`, `endHeight` | Parent height + 1, last replayed height |
 | `accumulatorBefore`, `accumulatorAfter` | The Batch replay accumulator before the first and after the last height, stepped per record as Metis `ReplayAccumulator::push` |
 | `historyFactsDigest` | `history_facts_digest` of the L1 sources the replay used. Each is `slot ‖ Beacon block root ‖ execution block hash`, the slot big-endian (draft), sorted. Aggregation authenticates them under a checkpoint registered on L1 |

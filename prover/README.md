@@ -2,8 +2,7 @@
 
 Watches Metis `L1Settlement`, proves Batches with the [DA](../guest/da/),
 [range](../guest/range/) and [aggregation](../guest/aggregation/) guests and
-settles them with `acceptRange`. It follows op-succinct's validity proposer
-(`validity/`): a Postgres `requests` table is the state machine, and every
+settles them with `acceptRange`. A Postgres `requests` table is the state machine, and every
 loop iteration derives from L1 what is still missing, so a restart needs no
 in-memory state (`docs/zkop/zk-metis-v5.md` §7.6–7.8).
 
@@ -29,15 +28,18 @@ in-memory state (`docs/zkop/zk-metis-v5.md` §7.6–7.8).
 > - The transaction carries no Manifest: the aggregation guest proves the
 >   registrations and publications of the Batches in the settlement's storage
 >   at the checkpoint's L1 block. Run in mock mode against geth v1.17.11 and
->   Prysm (minimal preset, checkpoint at the first Gloas slot): one Batch from
->   Genesis was indexed, checked and settled. `eth_getProof` of reth has not
->   been tried.
-> - Only a settlement starting at Genesis can be proven against a node today.
->   A state proof starting later resumes from the `L1_ANCHOR` opening in the
->   next height's witness, which the node's witness holds only when that
->   height updates the L1 source. On the devnet history every resume failed
->   with `missing native witness path`, so a settlement of several Batches has
->   not been run through the service.
+>   Prysm (minimal preset, Gloas at slot 128): one Batch from Genesis, then
+>   two Batches in one settlement under a checkpoint after Gloas, were
+>   indexed, checked and settled; the service waited for that checkpoint
+>   while the registered one was older than the publications. `eth_getProof`
+>   of reth has not been tried.
+> - A state proof that does not start at Genesis resumes from two openings of
+>   the parent's state, which it takes from `metis_getReplayResume`. That
+>   method is on `feat/multi-batch-settlement` only.
+> - A height whose NORMAL candidate was rejected for its execution hash is
+>   replayed with that candidate's header, which the node returns as
+>   `candidateHeader` on `feat/multi-batch-settlement` only, and only for
+>   heights it installed since.
 > - The history witness relies on the Beacon node serving
 >   `light_client/bootstrap` for the checkpoint's block root. Fetched from
 >   Prysm in the run above; other clients have not been tried.
@@ -85,7 +87,7 @@ upgrading a program retires the old rows.
 | Publication witness | `L1_RPC` `eth_getProof` of the settlement at the checkpoint's execution block: its account, `batchBlobCount` of each Batch and `publications` of each chosen publication, 100 storage keys per request. That block is finalized and can be older than the state a default node keeps, so `L1_RPC` must be an archive node or keep enough state history. The aggregation check verifies every proof |
 | History witness | Checkpoint block: Beacon API `/eth/v1/beacon/headers/{slot}` and `/eth/v1/beacon/light_client/bootstrap/{root}`. Execution headers from the checkpoint's execution block down to the oldest L1 source: `L1_RPC` `eth_getBlockByHash`, `eth_getBlockByNumber`. Beacon header per source before Gloas: `/eth/v1/beacon/headers/{root}`. From Gloas on, the Beacon headers from the checkpoint down to the oldest source, by the same endpoint. The registry's `network`, `instance`, `historyProfile`: `L1_RPC`. The aggregation check verifies every hash |
 | Blobs | Beacon API (`L1_BEACON_RPC`) `/eth/v1/beacon/blobs/{root}`; every blob's KZG commitment is recomputed and must hash to the wanted versioned hash |
-| Records, witnesses, L1 History, published and pending L1 sources, Genesis files | Metis node (`METIS_RPC`): `metis_getReplayInput`, `metis_getReplayWitness`, `metis_getReplayConfig` |
+| Records, witnesses, L1 History, published and pending L1 sources, Genesis files | Metis node (`METIS_RPC`): `metis_getReplayInput`, `metis_getReplayWitness`, `metis_getReplayResume`, `metis_getReplayConfig` |
 
 A state proof of heights `s..=e` resumes after `s - 1`: the Outbox checkpoint
 there is the anchor on L1 when `s - 1` is the accepted height, otherwise the

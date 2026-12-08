@@ -13,7 +13,12 @@ the settlement's storage, and commits the `SettlementProofValues` that Metis
 > - From Gloas on, that a source's Beacon block builds on its execution block
 >   is checked by the range guest, not here (see [L1 history](#l1-history)).
 > - It reads no Beacon state and follows the execution chain instead, so it
->   does not open each fact in the checkpoint's Beacon state.
+>   does not open each fact in the checkpoint's Beacon state. This way the
+>   prover never reads Beacon state: the standard Beacon API has no endpoint
+>   for a branch into an arbitrary historical state, so opening the facts
+>   there would take a node that keeps historical states, downloading whole
+>   states from it and building the branches. See
+>   [Why the execution chain](../../docs/l1-anchor.md#why-the-execution-chain).
 
 | Part | Where |
 | --- | --- |

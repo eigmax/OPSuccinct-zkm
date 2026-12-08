@@ -1,4 +1,4 @@
--- Metis prover state. Like op-succinct's validity proposer, the requests
+-- Metis prover state. The requests
 -- table is the state machine; everything else is an index of L1 events that
 -- can be rebuilt by rescanning.
 

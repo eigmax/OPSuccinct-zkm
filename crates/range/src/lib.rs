@@ -46,7 +46,7 @@ pub mod archive;
 
 /// Domain tag of [`RollupConfig::hash`]. Draft: Metis defines no rollup
 /// configuration hash.
-pub const ROLLUP_CONFIG_TAG: &[u8] = b"OPSUCCINCT_METIS_ROLLUP_CONFIG_DRAFT";
+pub const ROLLUP_CONFIG_TAG: &[u8] = b"METIS_ROLLUP_CONFIG_DRAFT";
 
 /// The Metis network configuration a replay runs under: the Genesis manifest
 /// identity, the execution Genesis height, the Outbox domain schedule and the
@@ -482,7 +482,7 @@ mod tests {
         };
         assert_eq!(
             config.hash(),
-            b256!("82cbb024060de548f0379ddb1aca91812f7aa0e4ff367dd8228fe8c37511a850")
+            b256!("3fc35b684ef2656d66ba33a6287923184e32adf356c4f9d8657ca97228739a1c")
         );
 
         // No successor: its flag, height and domain are zero.
@@ -490,7 +490,7 @@ mod tests {
         no_successor.outbox.as_mut().unwrap().successor = None;
         assert_eq!(
             no_successor.hash(),
-            b256!("3e818dcc7c536ac0c68ecf30b625cc49c3ca2863b459e06694fee8f4aa0d3364")
+            b256!("98fa81c6cb3a077fc02bdd84e4c55156f0af46100adef6fe0d9752808f4a3f12")
         );
 
         // No Outbox and no Hub upgrade.
@@ -501,7 +501,7 @@ mod tests {
         };
         assert_eq!(
             bare.hash(),
-            b256!("c59f54fcad0df2fe1e86f38f20fc80ae731f93dd7db76238fab1fc53cc07eb52")
+            b256!("3123eb4e0148565ea839d3eb11bef3dbff24132c5dacac8c8ec5de900c5339c2")
         );
 
         // Every field is bound, the authority by its exact text.

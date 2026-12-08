@@ -1,4 +1,4 @@
-//! The main loop, after op-succinct's validity proposer: Postgres holds every
+//! The main loop: Postgres holds every
 //! request, and each iteration derives from L1 what is still missing.
 //!
 //! 1. Index new L1 events (Batches, publications, checkpoints).

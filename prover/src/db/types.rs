@@ -2,8 +2,8 @@ use alloy_primitives::B256;
 use chrono::NaiveDateTime;
 use sqlx::FromRow;
 
-/// Where a request is. Like op-succinct's validity proposer, except that
-/// proving runs in this process, so there is no separate execution state.
+/// Where a request is. Proving runs in this process, so there is no
+/// separate execution state.
 #[derive(sqlx::Type, Debug, Copy, Clone, PartialEq, Eq)]
 #[sqlx(type_name = "smallint")]
 #[repr(i16)]
