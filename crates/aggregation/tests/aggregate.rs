@@ -3,11 +3,21 @@
 use alloy_primitives::{B256, U256, b256, keccak256};
 use alloy_sol_types::SolValue;
 use metis_aggregation::{
-    AggregationInput, BATCHES_TAG, OutboxCheckpoint, REPLAYS_TAG, RangePublicValues,
-    SettlementPublicValues, StateAnchor, aggregate, chain_digest, check_anchors,
-    history_facts_digest, replay_init, vkey_commitment,
+    AggregationInput, BATCHES_TAG, Fact, HistoryWitness, OutboxCheckpoint, REPLAYS_TAG,
+    RangePublicValues, SettlementPublicValues, StateAnchor, aggregate, authenticate_history,
+    chain_digest, check_anchors, history::checkpoint_id, history_facts_digest, replay_init,
+    vkey_commitment, witness::SyntheticL1,
 };
 use metis_da::DaPublicValues;
+use std::sync::OnceLock;
+
+/// Slot of the checkpoint the scenario's facts are authenticated under.
+const CHECKPOINT: u64 = 8;
+
+fn l1() -> &'static SyntheticL1 {
+    static L1: OnceLock<SyntheticL1> = OnceLock::new();
+    L1.get_or_init(|| SyntheticL1::new(12))
+}
 
 const DA_VKEY: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 const RANGE_VKEY: [u32; 8] = [9, 10, 11, 12, 13, 14, 15, 16];
@@ -70,14 +80,29 @@ fn range(
         accumulatorBefore: before,
         accumulatorAfter: after,
         historyFactsDigest: history_facts_digest(&facts(start)),
+        gloasSlot: u64::MAX,
         parent: anchor(start - 1),
         post: anchor(end),
     }
 }
 
 fn facts(start: u64) -> Vec<Vec<u8>> {
-    // Every range consumes the shared fact [0]; the lists are ascending.
-    vec![vec![0], vec![1, start as u8]]
+    // Every range starts from the source of slot 2 and switches to one of its
+    // own: slot 3, 4, 5 or 6. The lists are ascending.
+    vec![l1().fact(2).encode(), l1().fact(start / 5 + 1).encode()]
+}
+
+/// The slots of the merged facts, ascending.
+fn slots(facts: &[Vec<Vec<u8>>]) -> Vec<u64> {
+    let mut slots: Vec<u64> = facts
+        .iter()
+        .flatten()
+        .filter_map(|f| Fact::decode(f).ok())
+        .map(|f| f.slot)
+        .collect();
+    slots.sort_unstable();
+    slots.dedup();
+    slots
 }
 
 fn a0(d: &DaPublicValues) -> B256 {
@@ -114,7 +139,7 @@ impl Scenario {
             da: self.das.iter().map(DaPublicValues::encode).collect(),
             ranges: self.ranges.iter().map(RangePublicValues::encode).collect(),
             facts: self.facts.clone(),
-            history_checkpoint_id: [7; 32],
+            history: l1().witness(CHECKPOINT, &slots(&self.facts)),
         }
     }
 
@@ -125,6 +150,20 @@ impl Scenario {
     fn rejects(&self, what: &str) {
         assert!(self.run().is_err(), "accepted: {what}");
     }
+}
+
+/// The registered ID of a witness's checkpoint.
+fn id(history: &HistoryWitness) -> B256 {
+    let c = &history.checkpoint;
+    checkpoint_id(
+        c.network.into(),
+        c.instance.into(),
+        c.epoch,
+        c.header.slot,
+        c.header.root(),
+        c.header.state_root.into(),
+        c.profile.into(),
+    )
 }
 
 #[test]
@@ -152,7 +191,7 @@ fn aggregates_two_batches() {
             profile: b1.profile,
             batch: chain_digest(BATCHES_TAG, &[b1.batch, b2.batch]).unwrap(),
             replay: chain_digest(REPLAYS_TAG, &[b1.replay, b2.replay]).unwrap(),
-            historyCheckpointID: B256::repeat_byte(7),
+            historyCheckpointID: id(&input.history),
             rollupConfigHash: h("rollup", 0),
             rangeVkeyCommitment: vkey_commitment(&RANGE_VKEY),
             daVkeyCommitment: vkey_commitment(&DA_VKEY),
@@ -290,6 +329,24 @@ fn rejects_broken_links() {
                 s.ranges[0].historyFactsDigest = history_facts_digest(&s.facts[0]);
             }),
         ),
+        (
+            "Gloas slot differs",
+            Box::new(|s| s.ranges[1].gloasSlot = u64::MAX - 1),
+        ),
+        (
+            // The checkpoint's branch then has the wrong depth.
+            "Gloas slot below a Fulu checkpoint",
+            Box::new(|s| s.ranges.iter_mut().for_each(|r| r.gloasSlot = CHECKPOINT)),
+        ),
+        (
+            "two facts of one slot",
+            Box::new(|s| {
+                let mut other = l1().fact(3);
+                other.execution = l1().fact(4).execution;
+                s.facts[1].insert(1, other.encode());
+                s.ranges[1].historyFactsDigest = history_facts_digest(&s.facts[1]);
+            }),
+        ),
     ];
     for (what, change) in cases {
         let mut s = scenario();
@@ -305,6 +362,224 @@ fn rejects_broken_links() {
     let mut input = base.input();
     input.da[0].push(0);
     assert!(aggregate(&input, |_, _| {}).is_err());
+}
+
+/// A change to a history witness.
+type Tamper<'a> = &'a dyn Fn(&mut HistoryWitness);
+
+/// The merged facts are authenticated under the witness's checkpoint, whose
+/// ID is committed.
+#[test]
+fn history_is_authenticated() {
+    let s = scenario();
+    let run = |change: Tamper| {
+        let mut input = s.input();
+        change(&mut input.history);
+        aggregate(&input, |_, _| {}).map(|out| (out.historyCheckpointID, id(&input.history)))
+    };
+    let (committed, expected) = run(&|_| {}).unwrap();
+    assert_eq!(committed, expected);
+
+    // The guest does not know which checkpoints are registered: a changed
+    // preimage gives another ID, which `L1Settlement` finds unregistered.
+    for change in [
+        (&|w: &mut HistoryWitness| w.checkpoint.network[0] ^= 1) as Tamper,
+        &|w| w.checkpoint.instance[0] ^= 1,
+        &|w| w.checkpoint.profile[0] ^= 1,
+        &|w| w.checkpoint.epoch += 1,
+        &|w| w.checkpoint.header.slot += 1,
+        &|w| w.checkpoint.header.state_root[0] ^= 1,
+    ] {
+        let (committed, expected) = run(change).unwrap();
+        assert_eq!(committed, expected);
+        assert_ne!(committed, run(&|_| {}).unwrap().0);
+    }
+
+    // The newest fact's own block as the checkpoint, and a much later one.
+    let merged = slots(&s.facts);
+    for checkpoint in [5, 11] {
+        run(&|w| *w = l1().witness(checkpoint, &merged)).unwrap();
+    }
+    // A checkpoint older than a fact.
+    assert!(run(&|w| *w = l1().witness(4, &merged)).is_err());
+
+    let rejected: [(&str, Tamper); 9] = [
+        ("checkpoint block body", &|w| {
+            w.checkpoint.header.body_root[0] ^= 1
+        }),
+        ("checkpoint execution block", &|w| {
+            w.checkpoint.execution[0] ^= 1
+        }),
+        ("execution branch", &|w| {
+            w.checkpoint.execution_branch[3][0] ^= 1
+        }),
+        ("header bytes", &|w| w.headers[2][40] ^= 1),
+        ("missing header", &|w| {
+            w.headers.remove(1);
+        }),
+        ("headers below the oldest fact", &|w| {
+            *w = l1().witness(CHECKPOINT, &[1, 2, 3, 4, 5]);
+            w.beacons.remove(0);
+        }),
+        ("missing Beacon header", &|w| {
+            w.beacons.pop();
+        }),
+        ("another Beacon header", &|w| w.beacons.swap(0, 1)),
+        ("Beacon header of another slot", &|w| w.beacons[1].slot += 1),
+    ];
+    for (what, change) in rejected {
+        assert!(run(change).is_err(), "accepted: {what}");
+    }
+}
+
+/// From Gloas on a Beacon block proves the parent of its bid's block, and a
+/// fact's Beacon side is not authenticated.
+#[test]
+fn gloas_history() {
+    const GLOAS: u64 = 6;
+    let l1 = SyntheticL1::with_gloas(12, GLOAS);
+    let run = |checkpoint: u64, facts: &[Fact], gloas: u64| {
+        let slots: Vec<u64> = facts.iter().map(|f| f.slot).collect();
+        let encoded: Vec<Vec<u8>> = facts.iter().map(Fact::encode).collect();
+        let refs: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+        authenticate_history(&l1.witness(checkpoint, &slots), &refs, gloas)
+    };
+    let facts: Vec<Fact> = [2, 4, 7, 9].map(|slot| l1.fact(slot)).to_vec();
+    // A Gloas fact names the block below its slot's: the first Gloas block
+    // and the last Fulu block share one.
+    assert_eq!(l1.fact(GLOAS).execution, l1.fact(GLOAS - 1).execution);
+
+    // Under a Gloas checkpoint, and the Fulu facts under a Fulu one.
+    run(10, &facts, GLOAS).unwrap();
+    run(9, &facts, GLOAS).unwrap();
+    run(5, &facts[..2], GLOAS).unwrap();
+    // The branch of a checkpoint is read at its fork's index.
+    assert!(run(10, &facts, u64::MAX).is_err());
+    assert!(run(5, &facts[..2], 5).is_err());
+
+    let with = |at: usize, change: &dyn Fn(&mut Fact)| {
+        let mut facts = facts.clone();
+        change(&mut facts[at]);
+        run(10, &facts, GLOAS)
+    };
+    // A Fulu fact is authenticated whole.
+    assert!(with(1, &|f| f.beacon.0[0] ^= 1).is_err());
+    assert!(with(1, &|f| f.execution.0[0] ^= 1).is_err());
+    // A Gloas fact only in its execution block.
+    assert!(with(2, &|f| f.execution.0[0] ^= 1).is_err());
+    assert!(with(3, &|f| f.execution = l1.fact(3).execution).is_err());
+    with(2, &|f| f.beacon.0[0] ^= 1).unwrap();
+    // Gloas Beacon blocks can share an execution block.
+    with(3, &|f| f.execution = facts[2].execution).unwrap();
+    // Which check a fact gets follows from its slot, which its range proof
+    // commits: given a Gloas slot, a fact is checked as a Gloas fact.
+    with(1, &|f| f.slot = GLOAS).unwrap();
+    assert!(with(2, &|f| f.slot = GLOAS - 1).is_err());
+
+    // The last payload before Gloas is the checkpoint L1 block of the first
+    // Gloas checkpoint:
+    // that block's parent is the Beacon block carrying it.
+    let last = [l1.fact(GLOAS - 1)];
+    run(GLOAS, &last, GLOAS).unwrap();
+    run(GLOAS + 1, &last, GLOAS).unwrap();
+    // Not another Fulu block for that payload, as an older fact would be.
+    let mut other = l1.fact(GLOAS - 2);
+    other.execution = last[0].execution;
+    assert!(run(GLOAS, &[other], GLOAS).is_err());
+}
+
+/// Gloas slots that withhold their payload have a Beacon block and no
+/// execution block.
+#[test]
+fn withheld_payloads() {
+    const GLOAS: u64 = 6;
+    let run = |l1: &SyntheticL1, checkpoint: u64, slots: &[u64]| {
+        let encoded: Vec<Vec<u8>> = slots.iter().map(|s| l1.fact(*s).encode()).collect();
+        let refs: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+        authenticate_history(&l1.witness(checkpoint, slots), &refs, GLOAS)
+    };
+
+    // Slots 8 and 9 withhold: the blocks of 8, 9 and 10 all build on the
+    // payload of slot 7, and so do their sources.
+    let l1 = SyntheticL1::with_withheld(14, GLOAS, &[8, 9]);
+    assert_eq!(l1.fact(8).execution, l1.fact(10).execution);
+    assert_ne!(l1.fact(8).execution, l1.fact(11).execution);
+    run(&l1, 13, &[2, 4, 8, 9, 10, 12]).unwrap();
+    // A checkpoint whose own payload is withheld, or that builds on a
+    // withheld slot.
+    run(&l1, 9, &[2, 4, 8]).unwrap();
+    run(&l1, 10, &[2, 4, 8, 9]).unwrap();
+    // The witness holds one header per payload, not per slot: those of
+    // slots 12, 11, 10 and 7.
+    assert_eq!(l1.witness(13, &[8]).headers.len(), 4);
+
+    // The first Gloas slots withhold: the first payload after the fork names
+    // the Beacon block before its own, not the last Fulu block. The Beacon
+    // headers of slots 7 and 6 link it down to that block.
+    let l1 = SyntheticL1::with_withheld(14, GLOAS, &[GLOAS, GLOAS + 1]);
+    run(&l1, 13, &[2, 4, GLOAS, 9]).unwrap();
+    let last = [GLOAS - 1];
+    let facts = [l1.fact(GLOAS - 1).encode()];
+    let refs = [facts[0].as_slice()];
+    let full = l1.witness(13, &last);
+    assert_eq!(full.bridge.len(), 2);
+    authenticate_history(&full, &refs, GLOAS).unwrap();
+    // Under a checkpoint below the first payload after the fork, the bridge
+    // starts at the checkpoint block's parent.
+    assert_eq!(l1.witness(GLOAS + 1, &last).bridge.len(), 1);
+    run(&l1, GLOAS + 1, &last).unwrap();
+    run(&l1, GLOAS + 2, &last).unwrap();
+
+    type Tamper<'a> = &'a dyn Fn(&mut HistoryWitness);
+    let cases: [(&str, Tamper); 5] = [
+        ("no bridge", &|w| w.bridge.clear()),
+        ("short bridge", &|w| {
+            w.bridge.pop();
+        }),
+        ("bridge out of order", &|w| w.bridge.swap(0, 1)),
+        ("changed bridge header", &|w| {
+            w.bridge[1].proposer_index += 1
+        }),
+        ("bridge past the fact", &|w| {
+            let below = w.beacons[0].clone();
+            w.bridge.push(below)
+        }),
+    ];
+    for (what, tamper) in cases {
+        let mut w = full.clone();
+        tamper(&mut w);
+        assert!(
+            authenticate_history(&w, &refs, GLOAS).is_err(),
+            "accepted: {what}"
+        );
+    }
+    // The bridge cannot give that payload to an older Fulu block: it is not
+    // the block the payload names as its parent's child.
+    let mut older = l1.fact(GLOAS - 2);
+    older.execution = l1.fact(GLOAS - 1).execution;
+    let mut w = full.clone();
+    w.bridge.push(w.beacons[0].clone());
+    w.beacons = l1.witness(13, &[GLOAS - 2]).beacons;
+    let encoded = older.encode();
+    assert!(authenticate_history(&w, &[encoded.as_slice()], GLOAS).is_err());
+}
+
+/// Same ID as Metis `HistoryRegistry` registered on a devnet
+/// (`tools/genesis/register-checkpoint.mjs`).
+#[test]
+fn checkpoint_id_vector() {
+    assert_eq!(
+        checkpoint_id(
+            b256!("d01bbaac48bfe663008ec5882d3bec8c8ebab0f1f9199684386dcb222a40d43c"),
+            b256!("3d9dbdb26608ad84a87d29b894edf203909fae598e92074f5ce709f7479ea9bd"),
+            9,
+            72,
+            b256!("70e07224e1002d4f6d515132c1f60487f8d348b3ae2035f5a51d475f27356d0e"),
+            b256!("ba874bf2bac62a5367f47f42b071b28d03c29ab81d45be9b23617e33d035e7dc"),
+            b256!("7981d0abe0d2a852d114acc5e500ba6297e2345e380bf448a0dbd27f1a8f1cb4"),
+        ),
+        b256!("a119db26a9d3c45e343704d4b09c2cde92e17c34309e259b3d3b8a4081f3660a")
+    );
 }
 
 /// The anchor checks of `L1Settlement.acceptRange` hold for the settled
@@ -585,10 +860,14 @@ fn word_decoders_are_strict_abi() {
     let mut padded = range.clone();
     padded[5 * 32 + 23] = 1;
     assert!(decode_range(&padded).is_err());
-    // parent.outbox.present is word 16 (bool).
+    // gloasSlot is word 10 (uint64).
+    let mut padded = range.clone();
+    padded[10 * 32] = 1;
+    assert!(decode_range(&padded).is_err());
+    // parent.outbox.present is word 17 (bool).
     let mut flag = range.clone();
-    flag[16 * 32 + 31] = 2;
+    flag[17 * 32 + 31] = 2;
     assert!(decode_range(&flag).is_err());
-    flag[16 * 32 + 31] = 0;
+    flag[17 * 32 + 31] = 0;
     assert!(!decode_range(&flag).unwrap().parent.outbox.present);
 }

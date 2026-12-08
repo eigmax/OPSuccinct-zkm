@@ -5,16 +5,20 @@ the DA proofs of m >= 1 contiguous Batches and the range proofs covering them,
 checks that they join up, and commits the `SettlementProofValues` that Metis
 `L1Settlement.acceptRange` verifies.
 
-> **Not production-ready.** The History Facts the range proofs consumed are
-> checked against their digests and merged, but not yet authenticated under the
-> finalized checkpoint: `historyCheckpointID` is taken from the input
-> (`authenticate_history` in `crates/aggregation`). Metis has not defined
-> the facts' encoding, their digest or the checkpointID derivation (v5 §10
-> item 6).
+> **Not production-ready.**
+>
+> - The History Facts encoding and digest are drafts: Metis defines the
+>   checkpoint ID (`HistoryRegistry.sol`) but no canonical facts encoding.
+> - From Gloas on, only the execution block of an L1 source is authenticated,
+>   not its slot and Beacon root (see [L1 history](#l1-history)).
+> - It reads no Beacon state and follows the execution chain instead, so it
+>   does not open each fact in the checkpoint's Beacon state.
 
 | Part | Where |
 | --- | --- |
 | Checks, input and public values | [`crates/aggregation`](../../crates/aggregation/src/lib.rs) |
+| L1 history authentication | [`crates/aggregation/src/history.rs`](../../crates/aggregation/src/history.rs) |
+| History witness from node responses | [`crates/aggregation/src/witness.rs`](../../crates/aggregation/src/witness.rs) (feature `witness`) |
 | Guest entrypoint | [`src/main.rs`](src/main.rs) |
 | Execution in the Ziren executor | [`host`](../../host/bin/execute_aggregation.rs) `execute-aggregation` |
 
@@ -41,9 +45,71 @@ checks that they join up, and commits the `SettlementProofValues` that Metis
    `replayCommitment`, so the records are the same unless keccak256 collides.
 5. **Continuous state.** Each range proof's post-state equals the next one's
    parent state in every field, across Batch boundaries too.
-6. **L1 history (placeholder).** Each range proof's facts list is strictly
-   ascending and matches its `historyFactsDigest`. The lists are merged into one
-   sorted set, which is not yet authenticated.
+6. **L1 history.** Each range proof's facts list is strictly ascending and
+   matches its `historyFactsDigest`, and all range proofs commit the same
+   `gloasSlot`. The lists are merged into one sorted set, and every fact of it
+   is authenticated under one finalized checkpoint (below).
+
+## L1 history
+
+The whole path, from the replay to the contract, is in
+[L1 anchor authentication](../../docs/l1-anchor.md).
+
+A fact is `slot ‖ Beacon block root ‖ execution block hash` (72 bytes, the slot
+big-endian; the fields of Metis `metis-da range-input` facts). It names an L1
+source the replay used: a finalized Beacon block and the execution block Metis
+pairs with it. Before Gloas that is the block's own payload. From Gloas
+(EIP-7732) on the Beacon block carries a builder's bid, and the source's
+execution block is the parent of the bid's block: the last payload executed
+before it. The range guest emits one fact per source.
+
+The checkpoint is a finalized Beacon block that `HistoryRegistry` registered
+from EIP-4788. The guest authenticates the facts from it along the execution
+chain:
+
+1. It recomputes the checkpoint ID,
+   `keccak256(abi.encode(keccak256("METIS_HISTORY_CHECKPOINT_V1"), network, instance, epoch, slot, blockRoot, stateRoot, historyProfile))`,
+   from the checkpoint block's header and commits it. `L1Settlement` accepts
+   only a registered ID, which binds every field of the preimage.
+2. An SSZ branch from the header's `body_root` gives the **checkpoint L1 block
+   hash**: the hash of the block's own execution payload (generalized index
+   812) before Gloas, of the parent of its bid's block (2856) from Gloas on.
+   The fork is told by the
+   checkpoint's slot against `gloasSlot`, the first Gloas slot the range guest
+   derives from the rollup configuration's authority.
+3. RLP execution headers hash-link the checkpoint L1 block down to the oldest
+   fact's execution block. Every fact's execution hash must be one of them, in slot order, and
+   no header may be left below the oldest fact.
+4. Before Gloas, a fact's Beacon header must hash to its Beacon root and hold
+   its slot, and that block must be the one that carried the execution block:
+   - its root is the `parentBeaconBlockRoot` (EIP-4788) of the header above
+     the execution block, or the checkpoint's own block root for the
+     checkpoint L1 block. At the fork, Gloas blocks whose payloads are not in
+     the chain can lie in between; their Beacon headers then link down to it
+     by `parent_root`;
+   - its `parent_root` is the `parentBeaconBlockRoot` of the execution block
+     itself.
+
+Two facts of one slot are rejected. No Beacon state is needed: the witness is
+the checkpoint block's header and execution branch, the execution headers, one
+Beacon header per fact before Gloas and the Beacon headers of that gap.
+
+### What a Gloas fact is authenticated for
+
+Step 4 is not done for a fact at or after `gloasSlot`: only its execution
+block is authenticated, as a finalized block of the checkpoint's chain. Its
+slot and Beacon root are not.
+
+That covers everything a source gives the L2 state. The L1Origin projection
+holds the execution number, time, hash and state root, and the DA fees come
+from the execution header's fee fields, which the replay checks the source
+against. The slot and Beacon root are used only to identify the source in the
+CL state (`Anchor::value_root`, under the Validator's signature) and to order
+sources when the replay's light client authenticates a successor.
+
+Cost in the Ziren executor: about 12,000 cycles per execution header of real
+size (about 620 bytes), so about 5 million for 400 L1 blocks below the
+checkpoint and 90 million for a day of them (7,500).
 
 ## Output
 
@@ -53,7 +119,7 @@ checks that they join up, and commits the `SettlementProofValues` that Metis
 | --- | --- |
 | `network`, `instance`, `profile` | Shared by all sub-proofs |
 | `batch`, `replay` | Fold over the Batches of their BatchIDs and replay commitments: `d_1 = x_1`, `d_j = keccak256(abi.encode(keccak256(tag), d_{j-1}, x_j))`; for one Batch, its own values |
-| `historyCheckpointID` | From the input (placeholder) |
+| `historyCheckpointID` | ID of the checkpoint the facts were authenticated under |
 | `rollupConfigHash` | Shared by the range proofs |
 | `rangeVkeyCommitment`, `daVkeyCommitment` | The two key digests, eight words big-endian |
 | `parent`, `post` | First range proof's parent, last one's post-state |
@@ -65,14 +131,14 @@ The contract recomputes the same folds from the Manifests.
 The range proofs come from the [range guest](../range/), whose public values
 are `RangePublicValues`: network, instance, profile, BatchID, rollup config
 hash, start and end heights, accumulator before and after, History Facts
-digest, parent and post anchors. This is Metis `StateProofOutput`
-(`proof.md` §9.1) with the bindings that section requires.
+digest, first Gloas slot, parent and post anchors. This is Metis
+`StateProofOutput` with its bindings.
 
 ## Input
 
 `write(&AggregationInput)`: both program key digests, the DA public values in
 Batch order, the range public values in height order, one facts list per range
-proof, and the checkpoint ID. Then one `write_proof` per sub-proof, in the order
+proof, and the history witness (`HistoryWitness`). Then one `write_proof` per sub-proof, in the order
 the guest verifies them: every DA proof, then every range proof.
 
 ## Build and run

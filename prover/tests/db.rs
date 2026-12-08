@@ -233,9 +233,28 @@ async fn index_and_frontier_queries() {
     db.insert_checkpoint(registry, B256::repeat_byte(2), 2, 64, 8)
         .await
         .unwrap();
+    let second = metis_prover::history::Registered {
+        id: B256::repeat_byte(2),
+        epoch: 2,
+        slot: 64,
+    };
+    assert_eq!(db.latest_checkpoint(registry).await.unwrap(), Some(second));
     assert_eq!(
-        db.latest_checkpoint(registry).await.unwrap(),
-        Some(B256::repeat_byte(2))
+        db.checkpoint(registry, second.id).await.unwrap(),
+        Some(second)
+    );
+    assert_eq!(
+        db.checkpoint(registry, B256::repeat_byte(1))
+            .await
+            .unwrap()
+            .map(|c| c.slot),
+        Some(32)
+    );
+    assert!(
+        db.checkpoint(registry, B256::repeat_byte(3))
+            .await
+            .unwrap()
+            .is_none()
     );
 
     assert_eq!(db.cursor().await.unwrap(), None);

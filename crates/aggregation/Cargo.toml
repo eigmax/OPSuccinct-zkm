@@ -11,9 +11,17 @@ metis-da = { path = "../da" }
 alloy-primitives = { version = "1", default-features = false }
 alloy-sol-types = { version = "1", default-features = false }
 serde = { workspace = true }
+sha2 = "0.10"
 anyhow = { workspace = true }
+serde_json = { workspace = true, optional = true }
+alloy-rlp = { version = "0.3", optional = true }
+
+[features]
+# Build history witnesses from Ethereum node responses (host side only).
+witness = ["dep:serde_json", "dep:alloy-rlp"]
 
 [dev-dependencies]
+metis-aggregation = { path = ".", features = ["witness"] }
 metis-da-blob = { workspace = true }
 metis-protocol = { workspace = true }
 serde_json = { workspace = true }

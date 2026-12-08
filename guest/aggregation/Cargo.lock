@@ -1969,6 +1969,7 @@ dependencies = [
  "anyhow",
  "metis-da",
  "serde",
+ "sha2",
 ]
 
 [[package]]

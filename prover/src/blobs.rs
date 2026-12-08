@@ -42,7 +42,7 @@ impl Beacon {
         })
     }
 
-    async fn get(&self, path: &str) -> Result<Value> {
+    pub async fn get(&self, path: &str) -> Result<Value> {
         Ok(self
             .client
             .get(format!("{}{path}", self.url))

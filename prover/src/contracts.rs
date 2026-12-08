@@ -86,6 +86,9 @@ sol! {
     interface IHistoryRegistry {
         event CheckpointRegistered(bytes32 indexed id, uint64 epoch, uint64 slot, bytes32 blockRoot, bytes32 stateRoot);
         function registered(bytes32 id) external view returns (bool);
+        function network() external view returns (bytes32);
+        function instance() external view returns (bytes32);
+        function historyProfile() external view returns (bytes32);
     }
 
     /// Metis `contracts/dev/l1/DevelopmentProofFixtures.sol`: accepts exactly

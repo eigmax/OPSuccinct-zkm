@@ -1,9 +1,14 @@
-//! Range replay of Metis test vector `spec/testvectors/source-history.tar.gz`
-//! (metis 2b01375): heights 1..=5 from Genesis, with a source switch at 4.
+//! Range replay of Metis test vectors `spec/testvectors/source-history.tar.gz`
+//! (heights 1..=5 from Genesis, with a source switch at 4) and
+//! `gloas-history.tar.gz` (the same over an L1 that activates Gloas), both of
+//! metis 2b01375.
 use alloy_primitives::B256;
 use alloy_sol_types::SolValue;
 use anyhow::Result;
-use metis_aggregation::{AggregationInput, aggregate, replay_init};
+use metis_aggregation::{
+    AggregationInput, Fact, HistoryWitness, aggregate, authenticate_history,
+    history::checkpoint_id, replay_init, witness,
+};
 use metis_da::DaPublicValues;
 use metis_da_blob::manifest::{BatchManifest, ReplayAccumulator};
 use metis_protocol::{BlockIDDomain, Hash, normal::ReplayRecord};
@@ -66,6 +71,76 @@ fn resumed(before: B256) -> Result<RangeInput> {
     Ok(input)
 }
 
+/// L1 evidence files of an archive, oldest first, each as a History.
+fn evidence(a: &Archive, names: &[&str]) -> Vec<serde_json::Value> {
+    names
+        .iter()
+        .map(|name| {
+            let json: serde_json::Value = serde_json::from_slice(a.read(name).unwrap()).unwrap();
+            if json["Evidence"].is_null() {
+                serde_json::json!({ "Evidence": json })
+            } else {
+                json
+            }
+        })
+        .collect()
+}
+
+fn finalized(history: &serde_json::Value) -> &serde_json::Value {
+    &history["Evidence"]["light"]["data"]["finalized_header"]
+}
+
+/// The witness authenticating `facts` under the newest of these histories as
+/// the checkpoint: its light-client header, the execution headers down to the
+/// oldest history's block, and the Beacon headers of the facts before Gloas.
+fn history_of(
+    evidence: &[serde_json::Value],
+    facts: &[Vec<u8>],
+    gloas_slot: u64,
+) -> Result<HistoryWitness> {
+    let checkpoint = witness::checkpoint(
+        finalized(evidence.last().unwrap()),
+        B256::repeat_byte(0x41),
+        B256::repeat_byte(0x42),
+        B256::repeat_byte(0x43),
+        4,
+        gloas_slot,
+    )?;
+    let mut headers = Vec::new();
+    for e in evidence.iter().rev() {
+        headers.push(witness::execution_header_rlp(&e["Evidence"]["header"])?);
+        for h in e["Execution"].as_array().into_iter().flatten() {
+            headers.push(witness::execution_header_rlp(h)?);
+        }
+    }
+    let mut beacons = Vec::new();
+    for fact in facts {
+        let fact = Fact::decode(fact)?;
+        if fact.slot < gloas_slot {
+            beacons.push(
+                evidence
+                    .iter()
+                    .map(|e| witness::beacon_header(&finalized(e)["beacon"]).unwrap())
+                    .find(|h| h.root() == fact.beacon)
+                    .expect("a source of the archive"),
+            );
+        }
+    }
+    Ok(HistoryWitness {
+        checkpoint,
+        headers,
+        beacons,
+        bridge: Vec::new(),
+    })
+}
+
+/// The Genesis source, then the History of heights 1 and 2.
+const SOURCES: [&str; 3] = ["evidence.json", "1.history.json", "2.history.json"];
+
+fn history(facts: &[Vec<u8>]) -> Result<HistoryWitness> {
+    history_of(&evidence(archive(), &SOURCES), facts, u64::MAX)
+}
+
 fn whole() -> &'static RangeOutput {
     static WHOLE: OnceLock<RangeOutput> = OnceLock::new();
     WHOLE.get_or_init(|| {
@@ -97,6 +172,8 @@ fn whole_batch() -> Result<()> {
         v.historyFactsDigest,
         metis_aggregation::history_facts_digest(&out.facts)
     );
+    // The archive's L1 schedules no Gloas.
+    assert_eq!(v.gloasSlot, u64::MAX);
 
     let first = ReplayRecord::from_ssz_bytes(a.read("1.ssz")?).unwrap();
     let manifest = BatchManifest {
@@ -155,13 +232,220 @@ fn split_batch_aggregates() -> Result<()> {
             da: vec![da.abi_encode()],
             ranges: vec![r1.abi_encode(), r2.abi_encode()],
             facts: vec![first.facts.clone(), second.facts.clone()],
-            history_checkpoint_id: [0; 32],
+            history: history(&self::whole().facts)?,
         },
         |_, _| {},
     )?;
+    let checkpoint = history(&self::whole().facts)?.checkpoint;
+    assert_eq!(
+        settlement.historyCheckpointID,
+        checkpoint_id(
+            checkpoint.network.into(),
+            checkpoint.instance.into(),
+            checkpoint.epoch,
+            checkpoint.header.slot,
+            checkpoint.header.root(),
+            checkpoint.header.state_root.into(),
+            checkpoint.profile.into(),
+        )
+    );
     assert_eq!(settlement.parent, whole.parent);
     assert_eq!(settlement.post, whole.post);
     assert_eq!(settlement.replay, whole.accumulatorAfter);
+    Ok(())
+}
+
+/// The facts of the archive's replay are authenticated along its real L1
+/// execution chain, and only as that chain has them.
+#[test]
+fn facts_authenticate_under_a_checkpoint() -> Result<()> {
+    let facts = &whole().facts;
+    fn refs(facts: &[Vec<u8>]) -> Vec<&[u8]> {
+        facts.iter().map(Vec::as_slice).collect()
+    }
+    let full = history(facts)?;
+    // Slots 64, 96 and 128 carry execution blocks 31, 63 and 95.
+    assert_eq!(full.headers.len(), 65);
+    assert_eq!(full.checkpoint.header.slot, 128);
+    authenticate_history(&full, &refs(facts), u64::MAX)?;
+    let rejects = |w: &HistoryWitness, facts: &[Vec<u8>], gloas: u64, what: &str| {
+        assert!(
+            authenticate_history(w, &refs(facts), gloas).is_err(),
+            "accepted: {what}"
+        );
+    };
+
+    // An older checkpoint cannot authenticate a newer fact.
+    let evidence = evidence(archive(), &SOURCES);
+    let older = finalized(&evidence[1]);
+    let mut w = full.clone();
+    w.checkpoint = witness::checkpoint(older, B256::ZERO, B256::ZERO, B256::ZERO, 3, u64::MAX)?;
+    w.headers.drain(..32);
+    rejects(&w, facts, u64::MAX, "fact newer than the checkpoint");
+    // It authenticates the two facts it covers, the newer one as its own block.
+    w.beacons.pop();
+    authenticate_history(&w, &refs(&facts[..2]), u64::MAX)?;
+
+    // A fact naming another execution block, Beacon block or slot.
+    for (at, what) in [(71, "execution hash"), (39, "Beacon root"), (7, "slot")] {
+        for i in 0..facts.len() {
+            let mut facts = facts.clone();
+            facts[i][at] ^= 1;
+            rejects(&full, &facts, u64::MAX, what);
+        }
+    }
+    // A fact pairing a Beacon block with the execution block below its own.
+    let mut shifted = facts.clone();
+    let below = alloy_primitives::keccak256(&full.headers[33]);
+    shifted[1][40..].copy_from_slice(below.as_slice());
+    rejects(&full, &shifted, u64::MAX, "neighbouring execution block");
+
+    // A broken or incomplete header chain.
+    let mut w = full.clone();
+    w.headers.swap(10, 11);
+    rejects(&w, facts, u64::MAX, "unlinked headers");
+    let mut w = full.clone();
+    w.headers.pop();
+    rejects(&w, facts, u64::MAX, "chain short of the oldest fact");
+    let mut w = full.clone();
+    w.headers.remove(0);
+    rejects(&w, facts, u64::MAX, "chain not starting at the checkpoint");
+
+    // The checkpoint's execution block is bound to its Beacon block body.
+    let mut w = full.clone();
+    w.checkpoint.execution_branch[0][0] ^= 1;
+    rejects(&w, facts, u64::MAX, "execution branch");
+    let mut w = full.clone();
+    w.checkpoint.execution_branch.pop();
+    rejects(&w, facts, u64::MAX, "short execution branch");
+
+    // The checkpoint block is read as a block of its fork.
+    rejects(&full, facts, 128, "Fulu checkpoint read as a Gloas one");
+    authenticate_history(&full, &refs(facts), 129)?;
+    Ok(())
+}
+
+/// The replay of an L1 that activates Gloas at slot 192: its sources are the
+/// Fulu block of slot 64 and the Gloas blocks of slots 192 and 224.
+#[test]
+fn gloas_facts_authenticate() -> Result<()> {
+    const GLOAS: u64 = 192;
+    fn refs(facts: &[Vec<u8>]) -> Vec<&[u8]> {
+        facts.iter().map(Vec::as_slice).collect()
+    }
+    let a = Archive::open(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/gloas-history.tar.gz"),
+    )?;
+    let before = replay_init(
+        a.config()?.instance,
+        1,
+        LAST,
+        a.genesis_head()?.block_id.into(),
+    );
+    let out = replay(&RangeInput {
+        config: a.config()?,
+        settlement_instance: B256::repeat_byte(0x11),
+        settlement_profile: B256::repeat_byte(0x22),
+        batch: batch(),
+        accumulator_before: before,
+        start: a.genesis()?,
+        heights: (1..=LAST).map(|h| a.height(h)).collect::<Result<_>>()?,
+    })?;
+    assert_eq!(out.public_values.gloasSlot, GLOAS);
+    let facts = &out.facts;
+    let slots: Vec<u64> = facts
+        .iter()
+        .map(|f| Fact::decode(f).unwrap().slot)
+        .collect();
+    assert_eq!(slots, [64, 192, 224]);
+
+    let evidence = evidence(&a, &SOURCES);
+    let full = history_of(&evidence, facts, GLOAS)?;
+    // The checkpoint, the Gloas block of slot 224, proves the parent of its
+    // bid's block: execution block 223, not the block it bids on.
+    let bid: serde_json::Value = serde_json::from_slice(a.read("bid.json")?)?;
+    let hash = |key: &str| serde_json::from_value::<B256>(bid[key].clone()).unwrap();
+    assert_eq!(full.checkpoint.header.slot, 224);
+    assert_eq!(
+        B256::from(full.checkpoint.execution),
+        hash("parent_block_hash")
+    );
+    assert_ne!(hash("block_hash"), hash("parent_block_hash"));
+    assert_eq!(full.checkpoint.execution_branch.len(), 11);
+    // Blocks 223 down to 64, and one Beacon header: the Fulu fact's.
+    assert_eq!((full.headers.len(), full.beacons.len()), (160, 1));
+    authenticate_history(&full, &refs(facts), GLOAS)?;
+
+    let rejects = |w: &HistoryWitness, facts: &[Vec<u8>], gloas: u64, what: &str| {
+        assert!(
+            authenticate_history(w, &refs(facts), gloas).is_err(),
+            "accepted: {what}"
+        );
+    };
+    rejects(
+        &full,
+        facts,
+        u64::MAX,
+        "Gloas checkpoint read as a Fulu one",
+    );
+    // The checkpoint cannot prove the block its bid is on.
+    let mut w = full.clone();
+    w.checkpoint.execution = hash("block_hash").0;
+    rejects(&w, facts, GLOAS, "the bid's block");
+    for i in 0..facts.len() {
+        let mut changed = facts.clone();
+        changed[i][71] ^= 1;
+        rejects(&full, &changed, GLOAS, "execution hash");
+    }
+    // The Fulu fact is bound to its Beacon block, the Gloas facts are not.
+    let mut changed = facts.clone();
+    changed[0][39] ^= 1;
+    rejects(&full, &changed, GLOAS, "Fulu Beacon root");
+    let mut changed = facts.clone();
+    changed[2][39] ^= 1;
+    authenticate_history(&full, &refs(&changed), GLOAS)?;
+
+    // The fork boundary: the Fulu block of slot 191 carries the last payload
+    // before Gloas, execution block 191. It is not a source of the replay, so
+    // its fact is made here from the archive's headers.
+    let first = self::evidence(&a, &["evidence.json", "1.history.json"]);
+    let block = witness::beacon_header(&first[1]["Beacon"][0])?;
+    assert_eq!(block.slot, GLOAS - 1);
+    let mut w = history_of(&first, &[], GLOAS)?;
+    assert_eq!(w.checkpoint.header.slot, GLOAS);
+    let last = [Fact {
+        slot: block.slot,
+        beacon: block.root(),
+        execution: w.checkpoint.execution.into(),
+    }
+    .encode()];
+    // Under the first Gloas checkpoint it is the checkpoint L1 block, with
+    // no header above it.
+    w.headers.truncate(1);
+    w.beacons = vec![block.clone()];
+    authenticate_history(&w, &refs(&last), GLOAS)?;
+    // Under a later one the first Gloas payload names it.
+    let mut later = full.clone();
+    later.headers.truncate(33);
+    later.beacons = vec![block.clone()];
+    authenticate_history(&later, &refs(&last), GLOAS)?;
+    // Not the Fulu block before it.
+    let before = witness::beacon_header(&first[1]["Beacon"][1])?;
+    let mut wrong = Fact::decode(&last[0])?;
+    (wrong.slot, wrong.beacon) = (before.slot, before.root());
+    for mut witness in [w.clone(), later.clone()] {
+        witness.beacons = vec![before.clone()];
+        rejects(&witness, &[wrong.encode()], GLOAS, "another Fulu block");
+    }
+
+    // A Fulu checkpoint served in the Gloas format: slot 160, whose own
+    // payload is execution block 160. It covers the Fulu fact only.
+    let transition = self::evidence(&a, &["evidence.json", "transition.history.json"]);
+    let w = history_of(&transition, &facts[..1], GLOAS)?;
+    assert_eq!(w.checkpoint.header.slot, 160);
+    assert_eq!(w.checkpoint.execution_branch.len(), 9);
+    authenticate_history(&w, &refs(&facts[..1]), GLOAS)?;
+    rejects(&w, facts, GLOAS, "facts newer than the checkpoint");
     Ok(())
 }
 

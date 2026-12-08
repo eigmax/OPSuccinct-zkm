@@ -6,8 +6,9 @@
 //!
 //! Output: `abi.encode(SettlementPublicValues)`.
 //!
-//! Not production-ready: the History Facts are not yet authenticated under the
-//! checkpoint (`metis_aggregation::authenticate_history`).
+//! Not production-ready: the History Facts encoding is a draft, and from Gloas
+//! on only a source's execution block is authenticated
+//! (`metis_aggregation::history`).
 #![no_main]
 zkm_zkvm::entrypoint!(main);
 

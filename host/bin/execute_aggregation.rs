@@ -1,5 +1,6 @@
 //! Runs the aggregation guest ELF in the Ziren executor on a synthetic,
 //! consistent settlement of `batches` Batches with `ranges` range proofs each,
+//! whose L1 facts lie in `l1_blocks` L1 blocks below the history checkpoint,
 //! checks that it commits the same public values as `metis_aggregation::aggregate`,
 //! and reports the cycle count.
 //!
@@ -9,13 +10,13 @@
 //! ```sh
 //! guest/build.sh aggregation
 //! cargo run --release -p metis-host --bin execute-aggregation -- \
-//!     guest/aggregation/target/mipsel-zkm-zkvm-elf/release/metis-aggregation-program 2 4
+//!     guest/aggregation/target/mipsel-zkm-zkvm-elf/release/metis-aggregation-program 2 4 400
 //! ```
 use alloy_primitives::{B256, keccak256};
 use alloy_sol_types::{SolType, SolValue};
 use metis_aggregation::{
     AggregationInput, OutboxCheckpoint, RangePublicValues, SettlementPublicValues, StateAnchor,
-    aggregate, history_facts_digest, replay_init,
+    aggregate, history_facts_digest, replay_init, witness::SyntheticL1,
 };
 use metis_da::DaPublicValues;
 use zkm_core_executor::{Executor, Program, ZKMContext};
@@ -43,14 +44,19 @@ fn anchor(height: u64) -> StateAnchor {
 }
 
 /// `batches` Batches of 30 heights, each split into `ranges` range proofs.
-fn input(batches: u64, ranges: u64) -> AggregationInput {
+/// The history checkpoint is the last of `l1_blocks` L1 blocks.
+fn input(batches: u64, ranges: u64, l1_blocks: u64) -> AggregationInput {
     const SIZE: u64 = 30;
     let mut input = AggregationInput {
         da_vkey: [1; 8],
         range_vkey: [2; 8],
-        history_checkpoint_id: [7; 32],
         ..Default::default()
     };
+    let l1 = SyntheticL1::new(l1_blocks);
+    // Every range starts from the source of slot 0 and switches to its own,
+    // the sources spread over the L1 blocks below the checkpoint.
+    let step = (l1_blocks - 2) / (batches * ranges);
+    let mut slots = vec![0];
     for b in 0..batches {
         let (start, end) = (1 + b * SIZE, (b + 1) * SIZE);
         let da = DaPublicValues {
@@ -76,11 +82,9 @@ fn input(batches: u64, ranges: u64) -> AggregationInput {
             } else {
                 h("accumulator", e)
             };
-            // Each range consumes one shared and one own L1 fact.
-            let facts = vec![
-                vec![0u8; 64],
-                [vec![1u8], s.to_be_bytes().to_vec()].concat(),
-            ];
+            let own = slots.len() as u64 * step;
+            slots.push(own);
+            let facts = vec![l1.fact(0).encode(), l1.fact(own).encode()];
             input.ranges.push(
                 RangePublicValues {
                     network: da.network,
@@ -93,6 +97,7 @@ fn input(batches: u64, ranges: u64) -> AggregationInput {
                     accumulatorBefore: before,
                     accumulatorAfter: after,
                     historyFactsDigest: history_facts_digest(&facts),
+                    gloasSlot: u64::MAX,
                     parent: anchor(s - 1),
                     post: anchor(e),
                 }
@@ -103,6 +108,7 @@ fn input(batches: u64, ranges: u64) -> AggregationInput {
         }
         input.da.push(da.encode());
     }
+    input.history = l1.witness(l1_blocks - 1, &slots);
     input
 }
 
@@ -113,13 +119,18 @@ fn main() -> anyhow::Result<()> {
     });
     let batches = args.next().map_or(Ok(2), |a| a.parse())?;
     let ranges = args.next().map_or(Ok(4), |a| a.parse())?;
+    let l1_blocks = args.next().map_or(Ok(400), |a| a.parse())?;
     anyhow::ensure!(
         batches > 0 && (1..=30).contains(&ranges),
         "1 <= ranges <= 30"
     );
+    anyhow::ensure!(
+        l1_blocks >= batches * ranges + 2,
+        "an L1 block per range proof, and two more"
+    );
     let elf = std::fs::read(&elf_path)?;
 
-    let input = input(batches, ranges);
+    let input = input(batches, ranges, l1_blocks);
     let expected = aggregate(&input, |_, _| {})?;
 
     let context = ZKMContext::builder()
@@ -137,7 +148,7 @@ fn main() -> anyhow::Result<()> {
         "guest public values differ from metis_aggregation::aggregate"
     );
     println!(
-        "{batches} Batches x {ranges} range proofs: public values match; cycles: {}",
+        "{batches} Batches x {ranges} range proofs, {l1_blocks} L1 blocks: public values match; cycles: {}",
         executor.state.global_clk
     );
     // Scopes the guest marks with `cycle-tracker-report-start/end: <name>`.

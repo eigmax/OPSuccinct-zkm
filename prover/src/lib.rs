@@ -5,6 +5,7 @@ pub mod blobs;
 pub mod config;
 pub mod contracts;
 pub mod db;
+pub mod history;
 pub mod inputs;
 pub mod l1;
 pub mod metis_rpc;

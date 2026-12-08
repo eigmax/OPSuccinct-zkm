@@ -107,9 +107,9 @@ pub struct Config {
     /// Execution height of Metis Genesis (part of the rollup configuration).
     #[arg(long, env = "EXECUTION_GENESIS", default_value_t = 0)]
     pub execution_genesis: u64,
-    /// History checkpoint to name in settlements. Default: the latest
-    /// registered one. The aggregation guest does not yet authenticate
-    /// History Facts under it (see `crates/aggregation`).
+    /// History checkpoint to authenticate settlements' L1 history under.
+    /// Default: the latest registered one. It must be registered and not
+    /// older than the newest L1 source of the settlement.
     #[arg(long, env = "HISTORY_CHECKPOINT_ID")]
     pub history_checkpoint_id: Option<B256>,
 }

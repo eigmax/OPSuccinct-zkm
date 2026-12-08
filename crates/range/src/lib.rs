@@ -14,7 +14,8 @@
 //! - the parent state, committed as `parent`;
 //! - the rollup configuration, committed as [`RollupConfig::hash`];
 //! - the L1 sources it authenticated with light-client evidence, committed as
-//!   History Facts (DRAFT, see [`fact`]).
+//!   History Facts (DRAFT, see [`fact`]), which the aggregation guest
+//!   authenticates again under a checkpoint registered on L1.
 //!
 //! `instance`, `profile` and `batch` are settlement context that the replay
 //! does not use. They are committed as given, and aggregation checks them
@@ -22,7 +23,9 @@
 use alloy_primitives::{B256, Bytes, keccak256};
 use alloy_sol_types::SolValue;
 use anyhow::{Context, Result, anyhow, ensure};
-use metis_aggregation::{OutboxCheckpoint, RangePublicValues, StateAnchor, history_facts_digest};
+use metis_aggregation::{
+    Fact, OutboxCheckpoint, RangePublicValues, StateAnchor, history_facts_digest,
+};
 use metis_execution_stf::replay::{GenesisIdentity, OutboxSchedule, RangeReplay, Resume};
 use metis_protocol::{bridge::Checkpoint, l1::Anchor, normal::Head};
 use num_bigint::BigUint;
@@ -242,18 +245,34 @@ pub fn replay_step(accumulator: B256, height: u64, record: &[u8]) -> Result<B256
     Ok(keccak256(step))
 }
 
-/// The History Fact of an L1 source authenticated with light-client
-/// evidence: `slot ‖ number ‖ execution block hash ‖ execution state root`,
-/// heights 8 bytes big-endian. DRAFT: Metis has not defined History Facts
-/// (v5 §10 item 6). Facts order by slot, then L1 height.
+/// The History [`Fact`] of an L1 source authenticated with light-client
+/// evidence. DRAFT: Metis has not defined History Facts.
+/// Encoded facts order by slot.
 pub fn fact(source: &Anchor) -> Vec<u8> {
-    [
-        &source.slot.to_be_bytes()[..],
-        &source.number.to_be_bytes(),
-        &source.execution,
-        &source.state,
-    ]
-    .concat()
+    Fact {
+        slot: source.slot,
+        beacon: source.finalized.into(),
+        execution: source.execution.into(),
+    }
+    .encode()
+}
+
+/// First Gloas slot of the authority's L1, `u64::MAX` if Gloas is not
+/// scheduled (`gloasEpoch` of `u64::MAX`). Read as `metis_protocol::l1` reads
+/// the authority: the preset defaults to mainnet.
+pub fn gloas_slot(authority: &serde_json::Value) -> Result<u64> {
+    let slots_per_epoch = match authority.get("preset") {
+        None => 32,
+        Some(v) if v == "mainnet" => 32,
+        Some(v) if v == "minimal" => 8,
+        _ => anyhow::bail!("unsupported Beacon preset"),
+    };
+    let epoch: u64 = authority["gloasEpoch"]
+        .as_str()
+        .context("Gloas epoch")?
+        .parse()
+        .context("Gloas epoch")?;
+    Ok(epoch.saturating_mul(slots_per_epoch))
 }
 
 /// The [`StateAnchor`] of a replayed head and its Outbox checkpoint.
@@ -297,6 +316,7 @@ pub fn replay(input: &RangeInput) -> Result<RangeOutput> {
     let config = &input.config;
     let authority: serde_json::Value =
         serde_json::from_str(&config.authority).context("authority JSON")?;
+    let gloas_slot = gloas_slot(&authority)?;
     let identity = GenesisIdentity {
         instance: config.instance,
         chain_id: config.chain_id,
@@ -395,6 +415,7 @@ pub fn replay(input: &RangeInput) -> Result<RangeOutput> {
             accumulatorBefore: input.accumulator_before,
             accumulatorAfter: accumulator,
             historyFactsDigest: history_facts_digest(&facts),
+            gloasSlot: gloas_slot,
             parent,
             post,
         },

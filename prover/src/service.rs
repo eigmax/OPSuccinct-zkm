@@ -61,6 +61,7 @@ struct Shared {
     prover: Arc<Prover>,
     l1: DynProvider,
     settlement_address: Address,
+    registry: Address,
 }
 
 pub struct Service {
@@ -218,6 +219,7 @@ impl Service {
             },
             ctx: Arc::new(Shared {
                 settlement_address: config.settlement_address,
+                registry,
                 config,
                 db,
                 rpc,
@@ -430,9 +432,16 @@ impl Service {
         {
             return Ok(());
         }
+        let ids: Vec<B256> = proven
+            .iter()
+            .map(|b| B256::from_slice(&b.batch_id))
+            .collect();
         let registry = self.indexer.registry;
         let checkpoint = match self.ctx.config.history_checkpoint_id {
-            Some(c) => c,
+            Some(id) => db
+                .checkpoint(registry, id)
+                .await?
+                .with_context(|| format!("HISTORY_CHECKPOINT_ID {id} is not registered"))?,
             None => match db.latest_checkpoint(registry).await? {
                 Some(c) => c,
                 None => {
@@ -441,13 +450,38 @@ impl Service {
                 }
             },
         };
-        let ids: Vec<B256> = proven
-            .iter()
-            .map(|b| B256::from_slice(&b.batch_id))
-            .collect();
+        // The checkpoint must not be older than any L1 source the range
+        // proofs used: the facts are authenticated below its block.
+        let state = db
+            .live_requests(RequestType::State, start - 1, &self.commitments)
+            .await?;
+        let mut newest = None;
+        for r in state.iter().filter(|r| {
+            r.status == RequestStatus::Complete && r.batch_ids().iter().all(|id| ids.contains(id))
+        }) {
+            let facts = request_facts(r)?;
+            newest = newest.max(crate::history::newest_slot(
+                facts.iter().map(Vec::as_slice),
+            )?);
+        }
+        if newest.is_some_and(|slot| slot > checkpoint.slot) {
+            warn!(
+                checkpoint = %checkpoint.id,
+                slot = checkpoint.slot,
+                newest,
+                "history checkpoint is older than the newest L1 source; waiting for a later one"
+            );
+            return Ok(());
+        }
         let end = proven.last().expect("non-empty").end_height as u64;
-        self.ask(RequestType::Aggregation, start, end, &ids, Some(checkpoint))
-            .await
+        self.ask(
+            RequestType::Aggregation,
+            start,
+            end,
+            &ids,
+            Some(checkpoint.id),
+        )
+        .await
     }
 
     /// Collect finished tasks; a task error fails its request.
@@ -632,6 +666,15 @@ pub fn state_ranges(start: u64, end: u64, size: u64) -> Vec<(u64, u64)> {
     out
 }
 
+/// The encoded History Facts a completed state request stored.
+fn request_facts(r: &Request) -> Result<Vec<Vec<u8>>> {
+    let facts: Vec<String> = serde_json::from_value(r.facts.clone().unwrap_or_default())?;
+    Ok(facts
+        .iter()
+        .map(alloy_primitives::hex::decode)
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
 /// Build the input of `request`, prove it and store the result.
 async fn prove(ctx: Arc<Shared>, request: Request) -> Result<()> {
     let started = std::time::Instant::now();
@@ -781,13 +824,16 @@ async fn aggregation_stdin(
         da: vec![],
         ranges: vec![],
         facts: vec![],
-        history_checkpoint_id: request
+        history: Default::default(),
+    };
+    let checkpoint = B256::from(
+        request
             .history_checkpoint_id
             .as_deref()
             .map(<[u8; 32]>::try_from)
             .transpose()?
             .context("aggregation without checkpoint")?,
-    };
+    );
     let mut da_proofs = Vec::new();
     let mut state_proofs = Vec::new();
     for id in request.batch_ids() {
@@ -815,20 +861,34 @@ async fn aggregation_stdin(
                     .clone()
                     .context("state proof without public values")?,
             );
-            let facts: Vec<String> = serde_json::from_value(r.facts.clone().unwrap_or_default())?;
-            input.facts.push(
-                facts
-                    .iter()
-                    .map(alloy_primitives::hex::decode)
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
+            input.facts.push(request_facts(r)?);
             state_proofs.push((r.proof.clone().context("state proof missing")?, false));
         }
     }
+    // The L1 history the facts are authenticated with, under the checkpoint.
+    let mut merged: Vec<&[u8]> = input.facts.iter().flatten().map(Vec::as_slice).collect();
+    merged.sort_unstable();
+    merged.dedup();
+    let registered = ctx
+        .db
+        .checkpoint(ctx.registry, checkpoint)
+        .await?
+        .with_context(|| format!("checkpoint {checkpoint} is not indexed"))?;
+    let authority = serde_json::from_str(&ctx.rollup.authority).context("authority JSON")?;
+    input.history = crate::history::witness(
+        &ctx.l1,
+        &ctx.beacon,
+        ctx.registry,
+        registered,
+        &merged,
+        metis_range::gloas_slot(&authority)?,
+    )
+    .await
+    .context("history witness")?;
     // Admission: the sub-proofs must join up before the expensive proof.
     let expected = aggregate(&input, |_, _| {}).context("sub-proofs do not aggregate")?;
     ensure!(
-        expected.historyCheckpointID.0 == input.history_checkpoint_id,
+        expected.historyCheckpointID == checkpoint,
         "aggregation names another checkpoint"
     );
     let mut stdin = ZKMStdin::new();

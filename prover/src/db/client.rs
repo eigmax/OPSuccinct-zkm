@@ -1,4 +1,5 @@
 use super::types::*;
+use crate::history::Registered;
 use alloy_primitives::{Address, B256};
 use anyhow::{Result, ensure};
 use sqlx::{PgPool, postgres::PgPoolOptions};
@@ -180,16 +181,31 @@ impl Db {
     }
 
     /// The checkpoint registered last (by finalized slot).
-    pub async fn latest_checkpoint(&self, registry: Address) -> Result<Option<B256>> {
-        let row: Option<(Vec<u8>,)> = sqlx::query_as(
-            "SELECT checkpoint_id FROM checkpoints WHERE l1_chain_id = $1 AND registry_address = $2
+    pub async fn latest_checkpoint(&self, registry: Address) -> Result<Option<Registered>> {
+        let row: Option<(Vec<u8>, i64, i64)> = sqlx::query_as(
+            "SELECT checkpoint_id, epoch, slot FROM checkpoints
+             WHERE l1_chain_id = $1 AND registry_address = $2
              ORDER BY slot DESC LIMIT 1",
         )
         .bind(self.chain_id)
         .bind(registry.as_slice())
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.map(|r| B256::from_slice(&r.0)))
+        Ok(row.map(registered))
+    }
+
+    /// The registered checkpoint `id`, if indexed.
+    pub async fn checkpoint(&self, registry: Address, id: B256) -> Result<Option<Registered>> {
+        let row: Option<(Vec<u8>, i64, i64)> = sqlx::query_as(
+            "SELECT checkpoint_id, epoch, slot FROM checkpoints
+             WHERE l1_chain_id = $1 AND registry_address = $2 AND checkpoint_id = $3",
+        )
+        .bind(self.chain_id)
+        .bind(registry.as_slice())
+        .bind(id.as_slice())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(registered))
     }
 
     /// Registered Batches that start at `start` and extend `parent_block_id`,
@@ -456,5 +472,13 @@ impl Db {
         .execute(&self.pool)
         .await?
         .rows_affected())
+    }
+}
+
+fn registered((id, epoch, slot): (Vec<u8>, i64, i64)) -> Registered {
+    Registered {
+        id: B256::from_slice(&id),
+        epoch: epoch as u64,
+        slot: slot as u64,
     }
 }

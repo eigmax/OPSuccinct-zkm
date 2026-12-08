@@ -22,7 +22,7 @@ path = "bin/execute_aggregation.rs"
 [dependencies]
 metis-da = { path = "../crates/da", features = ["prove"] }
 metis-da-blob = { workspace = true }
-metis-aggregation = { path = "../crates/aggregation" }
+metis-aggregation = { path = "../crates/aggregation", features = ["witness"] }
 metis-range = { path = "../crates/range", features = ["archive"] }
 alloy-primitives = { version = "1", default-features = false }
 alloy-sol-types = { version = "1", default-features = false }

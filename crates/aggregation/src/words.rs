@@ -89,9 +89,9 @@ pub fn decode_da(bytes: &[u8]) -> Result<DaPublicValues> {
     })
 }
 
-/// `abi.encode(RangePublicValues)`: 10 words, then two 10-word anchors.
+/// `abi.encode(RangePublicValues)`: 11 words, then two 10-word anchors.
 pub fn decode_range(bytes: &[u8]) -> Result<RangePublicValues> {
-    let mut w = Words::new(bytes, 30)?;
+    let mut w = Words::new(bytes, 31)?;
     Ok(RangePublicValues {
         network: w.bytes32(),
         instance: w.bytes32(),
@@ -103,6 +103,7 @@ pub fn decode_range(bytes: &[u8]) -> Result<RangePublicValues> {
         accumulatorBefore: w.bytes32(),
         accumulatorAfter: w.bytes32(),
         historyFactsDigest: w.bytes32(),
+        gloasSlot: w.uint64()?,
         parent: w.anchor()?,
         post: w.anchor()?,
     })

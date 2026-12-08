@@ -14,7 +14,7 @@ and the L1 source updates. It commits `RangePublicValues` for the
 >   Until that branch is pushed, both `Cargo.toml` files patch the Metis
 >   crates to a local `../metis` checkout.
 > - The rollup config hash and the History Facts are draft encodings (see
->   below). Aggregation does not authenticate the facts yet.
+>   below).
 
 | Part | Where |
 | --- | --- |
@@ -60,7 +60,8 @@ and it commits each of them.
 | `rollupConfigHash` | `keccak256(abi.encode(keccak256("OPSUCCINCT_METIS_ROLLUP_CONFIG_DRAFT"), instance, chainId, executionProfile, upgrades[0], upgrades[1], executionGenesis, hasOutbox, outboxInitial, hasSuccessor, successorHeight, successorDomain, keccak256(authority JSON)))` (draft) |
 | `startHeight`, `endHeight` | Parent height + 1, last replayed height |
 | `accumulatorBefore`, `accumulatorAfter` | The Batch replay accumulator before the first and after the last height, stepped per record as Metis `ReplayAccumulator::push` |
-| `historyFactsDigest` | `history_facts_digest` of the L1 sources the replay authenticated with light-client evidence. Each is `slot ‖ number ‖ execution block hash ‖ execution state root`, heights big-endian (draft), sorted |
+| `historyFactsDigest` | `history_facts_digest` of the L1 sources the replay authenticated with light-client evidence. Each is `slot ‖ Beacon block root ‖ execution block hash`, the slot big-endian (draft), sorted. Aggregation authenticates them again under a checkpoint registered on L1 |
+| `gloasSlot` | First Gloas slot of L1 under the authority (`gloasEpoch` times the preset's slots per epoch), `type(uint64).max` if Gloas is not scheduled. Aggregation reads the checkpoint block as a block of its fork, and authenticates only the execution block of a fact at or after it |
 | `parent`, `post` | `StateAnchor` of the parent and of the last height: consensus height, BlockID and state root; execution height, block hash and state root; Outbox checkpoint |
 
 ## Input
@@ -85,7 +86,8 @@ of a Metis history archive and checks the committed bytes against
 `parent`; the witness of `parent + 1` must then open the parent's L1 source.
 
 Native tests: `cargo test -p metis-range`. They use Metis
-`spec/testvectors/source-history.tar.gz` (metis 2b01375) and check:
+`spec/testvectors/source-history.tar.gz` and `gloas-history.tar.gz`
+(metis 2b01375) and check:
 
 - a range over the whole Batch ends at the archive head, and Metis
   `ReplayAccumulator` gives the same replay commitment over the same records;
@@ -93,7 +95,11 @@ Native tests: `cargo test -p metis-range`. They use Metis
   whole range, and the aggregation accepts them with the Batch's DA values;
 - a resume fails without the pending source's History, with a wrong L1
   source or with a wrong parent header;
-- heights out of order fail.
+- heights out of order fail;
+- the facts of both replays are authenticated by aggregation along the
+  archives' real L1 execution headers: under a Fulu checkpoint, and over an L1
+  that activates Gloas under a Gloas checkpoint, which proves the parent of
+  its bid's block.
 
 ## Cost
 

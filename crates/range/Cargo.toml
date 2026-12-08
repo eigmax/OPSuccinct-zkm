@@ -27,5 +27,6 @@ archive = ["dep:flate2", "dep:tar", "dep:alloy-rlp"]
 
 [dev-dependencies]
 metis-range = { path = ".", features = ["archive"] }
+metis-aggregation = { path = "../aggregation", features = ["witness"] }
 metis-da-blob = { workspace = true }
 metis-da = { path = "../da" }

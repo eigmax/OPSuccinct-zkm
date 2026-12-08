@@ -4261,13 +4261,16 @@ name = "metis-aggregation"
 version = "0.1.0"
 dependencies = [
  "alloy-primitives",
+ "alloy-rlp",
  "alloy-sol-types",
  "anyhow",
+ "metis-aggregation",
  "metis-da",
  "metis-da-blob",
  "metis-protocol",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

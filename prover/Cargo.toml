@@ -14,7 +14,7 @@ path = "bin/prover.rs"
 [dependencies]
 metis-da = { path = "../crates/da", features = ["prove"] }
 metis-range = { path = "../crates/range" }
-metis-aggregation = { path = "../crates/aggregation" }
+metis-aggregation = { path = "../crates/aggregation", features = ["witness"] }
 metis-da-blob = { workspace = true }
 metis-protocol = { workspace = true }
 metis-execution-stf = { workspace = true }

@@ -20,21 +20,23 @@
 //! - every range proof's post-state equals the next one's parent state, in all
 //!   fields, also across Batches;
 //! - every range proof's History Facts list matches its digest; the lists are
-//!   merged into one sorted set.
+//!   merged into one sorted set, and every fact of it is authenticated under
+//!   a finalized Ethereum checkpoint whose ID is committed as
+//!   `historyCheckpointID` (see [`history`]).
 //!
-//! **Not yet implemented: authenticating the merged History Facts under a
-//! finalized Ethereum checkpoint.** Metis has not defined the facts' encoding,
-//! their digest, or the checkpointID derivation (v5 §10 item 6). Until it does,
-//! `historyCheckpointID` is taken from the input without proof, and the L1
-//! facts the range proofs consumed are not authenticated. The guest must not be
-//! used in production before [`authenticate_history`] is implemented.
+//! The History Facts encoding and digest are drafts: Metis has not defined
+//! them. From Gloas on only a fact's execution block is authenticated.
 use alloy_primitives::{B256, keccak256};
 use alloy_sol_types::{SolValue, sol};
 use anyhow::{Result, anyhow, ensure};
 use metis_da::DaPublicValues;
 use serde::{Deserialize, Serialize};
 
+pub mod history;
+#[cfg(feature = "witness")]
+pub mod witness;
 mod words;
+pub use history::{Fact, HistoryWitness, authenticate_history};
 pub use words::{decode_da, decode_range};
 
 sol! {
@@ -79,7 +81,7 @@ sol! {
 
     /// Public values of a range proof, committed as `abi.encode(RangePublicValues)`:
     /// replaying the records of heights `startHeight..=endHeight` of one Batch from
-    /// `parent` yields `post` (Metis `proof.md` §9.1 `StateProofOutput`).
+    /// `parent` yields `post` (Metis `StateProofOutput`).
     #[derive(Debug, PartialEq, Eq)]
     struct RangePublicValues {
         /// Metis network instance ID.
@@ -102,6 +104,9 @@ sol! {
         bytes32 accumulatorAfter;
         /// [`history_facts_digest`] of the L1 history facts the replay consumed.
         bytes32 historyFactsDigest;
+        /// First Gloas slot of L1 under the rollup configuration,
+        /// `type(uint64).max` if Gloas is not scheduled.
+        uint64 gloasSlot;
         /// State at `startHeight - 1`.
         StateAnchor parent;
         /// State at `endHeight`.
@@ -140,9 +145,9 @@ pub struct AggregationInput {
     pub ranges: Vec<Vec<u8>>,
     /// Per range proof, the History Facts it consumed, strictly ascending.
     pub facts: Vec<Vec<Vec<u8>>>,
-    /// The finalized checkpoint the facts are to be authenticated under.
-    /// Not yet authenticated: see [`authenticate_history`].
-    pub history_checkpoint_id: [u8; 32],
+    /// The finalized checkpoint and what authenticates the merged facts
+    /// under it.
+    pub history: HistoryWitness,
 }
 
 /// Fold tags of `L1Settlement.acceptRange` (metis `SettlementRange.sol`).
@@ -177,7 +182,7 @@ pub fn replay_init(network: B256, start: u64, end: u64, parent_block_id: B256) -
     keccak256(preimage)
 }
 
-/// Draft digest of a History Facts list: `keccak256(abi.encode(keccak256(tag), facts))`.
+/// Draft digest of a list of encoded [`Fact`]s: `keccak256(abi.encode(keccak256(tag), facts))`.
 pub fn history_facts_digest(facts: &[Vec<u8>]) -> B256 {
     let facts: Vec<alloy_primitives::Bytes> = facts.iter().map(|f| f.clone().into()).collect();
     keccak256((keccak256(HISTORY_FACTS_TAG), facts).abi_encode_params())
@@ -191,17 +196,6 @@ pub fn vkey_commitment(vkey: &[u32; 8]) -> B256 {
         *chunk = word.to_be_bytes();
     }
     B256::from(bytes)
-}
-
-/// Authenticate every merged History Fact under the finalized checkpoint and
-/// return the checkpoint's ID.
-///
-/// NOT IMPLEMENTED: returns the claimed ID without checking anything, because
-/// Metis has not defined the History Facts encoding or the checkpointID
-/// derivation. A proof made with this placeholder does not authenticate the
-/// L1 history its range proofs consumed.
-pub fn authenticate_history(claimed_checkpoint_id: B256, _merged_facts: &[&[u8]]) -> B256 {
-    claimed_checkpoint_id
 }
 
 /// The checks `L1Settlement.acceptRange` makes on the anchors of a settlement,
@@ -377,10 +371,15 @@ pub fn aggregate(
             "facts list differs from its range proof"
         );
     }
+    let gloas_slot = ranges[0].gloasSlot;
+    ensure!(
+        ranges.iter().all(|r| r.gloasSlot == gloas_slot),
+        "Gloas slot differs"
+    );
     let mut merged: Vec<&[u8]> = input.facts.iter().flatten().map(Vec::as_slice).collect();
     merged.sort_unstable();
     merged.dedup();
-    let checkpoint = authenticate_history(input.history_checkpoint_id.into(), &merged);
+    let checkpoint = authenticate_history(&input.history, &merged, gloas_slot)?;
 
     // 7. The settled transition as a whole.
     let (parent, post) = (&ranges[0].parent, &ranges[ranges.len() - 1].post);
