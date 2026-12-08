@@ -43,7 +43,7 @@ fn main() -> anyhow::Result<()> {
         if cursor.pending().is_some() && heights[0].history.is_none() {
             heights[0].history = history;
         }
-        archive.resume(parent, &cursor)?
+        archive.start_after(parent, &cursor)?
     };
     let input = RangeInput {
         config: archive.config()?,

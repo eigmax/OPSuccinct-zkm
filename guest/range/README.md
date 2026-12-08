@@ -9,7 +9,7 @@ and the L1 source updates. It commits `RangePublicValues` for the
 
 > **Not production-ready.**
 >
-> - It needs `RangeReplay::resume` and `Finality::External`, which Metis does
+> - It needs `RangeReplay::from_parent` and `Finality::External`, which Metis does
 >   not have yet. They live on
 >   [`felicityin/metis` `feat/range-resume`](https://github.com/felicityin/metis/tree/feat/range-resume).
 >   Until that branch is pushed, both `Cargo.toml` files patch the Metis
@@ -29,7 +29,7 @@ and the L1 source updates. It commits `RangePublicValues` for the
 
 - **Genesis.** `RangeReplay::from_genesis` checks the Genesis head against the
   network identity and takes the first L1 source from its evidence.
-- **An accepted parent H > 0.** `RangeReplay::resume` rebuilds the replay
+- **An accepted parent H > 0.** `RangeReplay::from_parent` rebuilds the replay
   cursor and authenticates it against the parent:
   - the head, from the parent's SSZ signed header; its BlockID is committed in
     `parent`, which aggregation links to the Batch's `parentBlockId`;

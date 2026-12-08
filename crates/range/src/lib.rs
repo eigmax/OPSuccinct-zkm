@@ -29,7 +29,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use metis_aggregation::{
     Fact, OutboxCheckpoint, RangePublicValues, StateAnchor, history_facts_digest,
 };
-use metis_execution_stf::replay::{GenesisIdentity, OutboxSchedule, RangeReplay, Resume};
+use metis_execution_stf::replay::{GenesisIdentity, OutboxSchedule, ParentState, RangeReplay};
 use metis_protocol::{
     bridge::Checkpoint,
     l1::{Anchor, Finality},
@@ -127,15 +127,15 @@ pub enum Start {
     /// At Genesis: its SSZ `normal::Head` and the JSON L1 evidence its
     /// source is authenticated with. Checked by `RangeReplay::from_genesis`.
     Genesis { head: Vec<u8>, evidence: String },
-    /// At an accepted parent height, see [`ResumeInput`].
-    Resume(Box<ResumeInput>),
+    /// At an accepted parent height, see [`ParentInput`].
+    Parent(Box<ParentInput>),
 }
 
-/// The parent state `RangeReplay::resume` authenticates.
+/// The parent state `RangeReplay::from_parent` authenticates.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ResumeInput {
+pub struct ParentInput {
     /// SSZ `normal::Header` of the parent height.
-    pub parent_header: Vec<u8>,
+    pub header: Vec<u8>,
     /// Outbox checkpoint after the parent height.
     pub outbox: Option<OutboxState>,
     /// L1 source the parent CL state publishes.
@@ -372,14 +372,14 @@ pub fn replay(input: &RangeInput) -> Result<RangeOutput> {
                 &evidence,
             )?
         }
-        Start::Resume(resume) => RangeReplay::resume(
+        Start::Parent(resume) => RangeReplay::from_parent(
             identity,
             config.execution_genesis,
             schedule,
             authority,
             Finality::External,
-            Resume {
-                parent_header: &resume.parent_header,
+            ParentState {
+                header: &resume.header,
                 outbox: resume.outbox.map(|c| Checkpoint {
                     identity: c.identity,
                     root: c.root,

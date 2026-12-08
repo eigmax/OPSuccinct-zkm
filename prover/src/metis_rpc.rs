@@ -1,5 +1,5 @@
 //! Client for the Metis node's replay-input RPC (`metis_getReplayInput`,
-//! `metis_getReplayWitness`, `metis_getReplayResume`, `metis_getReplayConfig`).
+//! `metis_getReplayWitness`, `metis_getReplayParent`, `metis_getReplayConfig`).
 use alloy_primitives::{B256, Bytes, U64, U256};
 use anyhow::{Context, Result, bail, ensure};
 use metis_range::L1Source;
@@ -136,7 +136,7 @@ impl MetisRpc {
     /// `height`: the RLP frontier opening the published L1 source under its
     /// consensus root, and the trie nodes opening L1Origin's latest record
     /// under its execution root.
-    pub async fn replay_resume(&self, height: u64) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+    pub async fn replay_parent(&self, height: u64) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Raw {
@@ -144,7 +144,7 @@ impl MetisRpc {
             origin_nodes: Vec<Bytes>,
         }
         let raw: Raw = self
-            .call("metis_getReplayResume", json!([format!("{height:#x}")]))
+            .call("metis_getReplayParent", json!([format!("{height:#x}")]))
             .await?;
         Ok((
             raw.source_frontier.to_vec(),

@@ -65,7 +65,7 @@ fn resumed(before: B256) -> Result<RangeInput> {
         parent.pending().is_some(),
         "vector has no pending source at the split"
     );
-    let mut input = input(a.resume(SPLIT, &parent)?, SPLIT + 1..=LAST, before)?;
+    let mut input = input(a.start_after(SPLIT, &parent)?, SPLIT + 1..=LAST, before)?;
     assert!(input.heights[0].history.is_none());
     input.heights[0].history = pending_history;
     Ok(input)
@@ -547,17 +547,17 @@ fn resume_checks() -> Result<()> {
     );
 
     let mut input = resumed(before)?;
-    let Start::Resume(resume) = &mut input.start else {
+    let Start::Parent(resume) = &mut input.start else {
         unreachable!()
     };
     resume.published.slot += 1;
     assert!(replay(&input).is_err());
 
     let mut input = resumed(before)?;
-    let Start::Resume(resume) = &mut input.start else {
+    let Start::Parent(resume) = &mut input.start else {
         unreachable!()
     };
-    resume.parent_header[0] ^= 1;
+    resume.header[0] ^= 1;
     assert!(replay(&input).is_err());
     Ok(())
 }
@@ -601,7 +601,7 @@ fn domain(tag: &[u8]) -> [u8; 32] {
 }
 
 /// The openings a Metis node exports at each height of the archive
-/// (`metis_getReplayResume`): the published L1 source leaf under the
+/// (`metis_getReplayParent`): the published L1 source leaf under the
 /// consensus root, and L1Origin's latest record under the execution root.
 fn exported_resume(
     parent: u64,
@@ -616,7 +616,7 @@ fn exported_resume(
             .to_vec())
     };
     let at = &all[parent.to_string()];
-    let Start::Resume(mut resume) = archive().resume(parent, replay)? else {
+    let Start::Parent(mut resume) = archive().start_after(parent, replay)? else {
         unreachable!()
     };
     resume.source_frontier = bytes(&at["sourceFrontier"])?;
@@ -626,7 +626,7 @@ fn exported_resume(
         .iter()
         .map(bytes)
         .collect::<Result<_>>()?;
-    Ok(Start::Resume(resume))
+    Ok(Start::Parent(resume))
 }
 
 /// A range resumed where no source is pending, whose heights supply no
@@ -658,7 +658,7 @@ fn resumed_range_without_history_keeps_parent_fact() -> Result<()> {
 
     // The same range from the witness of the next height cannot start.
     let mut from_witness = input.clone();
-    from_witness.start = a.resume(parent, &cursor)?;
+    from_witness.start = a.start_after(parent, &cursor)?;
     assert_eq!(
         replay(&from_witness).unwrap_err().to_string(),
         "missing native witness path"
@@ -666,7 +666,7 @@ fn resumed_range_without_history_keeps_parent_fact() -> Result<()> {
 
     // A source the parent does not publish is rejected under the exported opening.
     let mut other = input;
-    let Start::Resume(resume) = &mut other.start else {
+    let Start::Parent(resume) = &mut other.start else {
         unreachable!()
     };
     resume.published.slot += 1;

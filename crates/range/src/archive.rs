@@ -2,7 +2,7 @@
 //! `manifest.json`, `authority.json`, `evidence.json`, `commitments.json`
 //! and, per height h, `h.ssz`, `h.witness.rlp`, the execution or candidate
 //! header and `h.history.json` where the height needs one.
-use crate::{HeightInput, L1Source, OutboxState, ResumeInput, RollupConfig, Start};
+use crate::{HeightInput, L1Source, OutboxState, ParentInput, RollupConfig, Start};
 use alloy_primitives::B256;
 use alloy_rlp::Header;
 use anyhow::{Context, Result};
@@ -129,7 +129,7 @@ impl Archive {
     /// Start after `parent`, whose cursor `parent_replay` holds. The L1
     /// source and L1Origin record are opened by the witness of `parent + 1`,
     /// which must open the `L1_ANCHOR` leaf.
-    pub fn resume(&self, parent: u64, parent_replay: &RangeReplay) -> Result<Start> {
+    pub fn start_after(&self, parent: u64, parent_replay: &RangeReplay) -> Result<Start> {
         let record = ReplayRecord::from_ssz_bytes(self.read(&format!("{parent}.ssz"))?)
             .map_err(|e| anyhow::anyhow!("record SSZ: {e:?}"))?;
         let witness = self.read(&format!("{}.witness.rlp", parent + 1))?;
@@ -140,8 +140,8 @@ impl Archive {
             .into_iter()
             .map(|node| Ok(Header::decode_bytes(&mut &node[..], false)?.to_vec()))
             .collect::<Result<Vec<_>>>()?;
-        Ok(Start::Resume(Box::new(ResumeInput {
-            parent_header: record.header.as_ssz_bytes(),
+        Ok(Start::Parent(Box::new(ParentInput {
+            header: record.header.as_ssz_bytes(),
             outbox: parent_replay.outbox().map(|c| OutboxState {
                 identity: c.identity,
                 root: c.root,

@@ -1,7 +1,7 @@
 //! Guest inputs for one settlement frontier.
 //!
 //! A state proof of heights `s..=e` starts from the cursor after `s - 1`:
-//! - the head, from the record at `s - 1` (`RangeReplay::resume` checks it);
+//! - the head, from the record at `s - 1` (`RangeReplay::from_parent` checks it);
 //! - the published L1 source and a pending one, from the Metis node at `s - 1`;
 //! - the Outbox checkpoint: at the accepted height, the anchor on L1;
 //!   further on, the post-state of a native replay from the accepted height;
@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use metis_aggregation::{OutboxCheckpoint, StateAnchor, replay_init};
 use metis_protocol::normal::{Head, ReplayRecord};
 use metis_range::{
-    HeightInput, OutboxState, RangeInput, ResumeInput, RollupConfig, Schedule, Start, replay,
+    HeightInput, OutboxState, ParentInput, RangeInput, RollupConfig, Schedule, Start, replay,
     replay_step,
 };
 use ssz::{Decode, Encode};
@@ -120,9 +120,9 @@ async fn start_after(
         .map_err(|e| anyhow::anyhow!("record SSZ: {e:?}"))?;
     // Both openings are of the parent's state. The witness of the next height
     // holds them only when that height touches them, so the node exports them.
-    let (source_frontier, origin_nodes) = rpc.replay_resume(parent).await?;
-    let start = Start::Resume(Box::new(ResumeInput {
-        parent_header: record.header.as_ssz_bytes(),
+    let (source_frontier, origin_nodes) = rpc.replay_parent(parent).await?;
+    let start = Start::Parent(Box::new(ParentInput {
+        header: record.header.as_ssz_bytes(),
         outbox,
         published: at
             .published
