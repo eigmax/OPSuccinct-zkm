@@ -8,8 +8,6 @@ the settlement's storage, and commits the `SettlementProofValues` that Metis
 
 > **Not production-ready.**
 >
-> - The History Facts encoding and digest are drafts: Metis defines the
->   checkpoint ID (`HistoryRegistry.sol`) but no canonical facts encoding.
 > - From Gloas on, that a source's Beacon block builds on its execution block
 >   is checked by the range guest, not here (see [L1 history](#l1-history)).
 > - It reads no Beacon state and follows the execution chain instead, so it

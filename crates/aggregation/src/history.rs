@@ -46,9 +46,10 @@
 //! execution hash in its body (Metis `l1::external`). Here the Beacon block
 //! is shown to be finalized, and the execution block too.
 //!
-//! DRAFT: Metis defines the checkpoint ID (`HistoryRegistry.sol`) but no
-//! canonical History Facts encoding or digest. [`Fact::encode`] holds the
-//! fields of Metis `metis-da range-input` facts.
+//! Metis defines the checkpoint ID (`HistoryRegistry.sol`). The History Facts
+//! encoding and digest are defined here, since only the range and aggregation
+//! programs read them. [`Fact::encode`] holds the fields of Metis
+//! `metis-da range-input` facts.
 use alloy_primitives::{B256, U256, keccak256};
 use alloy_sol_types::SolValue;
 use anyhow::{Context, Result, ensure};

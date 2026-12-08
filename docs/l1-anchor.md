@@ -98,7 +98,8 @@ the digest of its sorted list (`historyFactsDigest`). The aggregation guest
 checks each list against its digest, merges the lists and removes duplicates.
 
 The fields are those of Metis `metis-da range-input` facts. The encoding and
-the digest are drafts: Metis has not defined them.
+the digest are defined by these programs: only the range and aggregation
+programs read them, and the digest is not an L1 public value.
 
 The range guest also commits `gloasSlot`, the first Gloas slot of L1: the
 authority's `gloasEpoch` times the preset's slots per epoch, or the largest
@@ -231,7 +232,6 @@ Beacon root is unique, so the two checks are about the same block.
 
 ## Limits
 
-- **Draft encodings.** The fact encoding and digest are not Metis's.
 - **The checkpoint must cover the anchors.** Its executed block must be at or
   above every fact's. The prover waits for a later registered checkpoint
   while the newest fact's slot is above the latest one's.

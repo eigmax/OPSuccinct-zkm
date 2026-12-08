@@ -17,8 +17,6 @@ and the L1 source updates. It commits `RangePublicValues` for the
 > - A range proof does not show that its L1 sources are finalized. It is
 >   sound only with the aggregation guest, which authenticates them under a
 >   registered checkpoint (see [L1 anchor authentication](../../docs/l1-anchor.md)).
-> - The rollup config hash and the History Facts are draft encodings (see
->   below).
 
 | Part | Where |
 | --- | --- |
@@ -67,10 +65,10 @@ its L1 sources, and it commits each of them.
 | --- | --- |
 | `network` | Metis network instance ID of the configuration |
 | `instance`, `profile`, `batch` | Settlement instance, settlement profile and BatchID, as given. Aggregation checks them against the Batch's DA proof |
-| `rollupConfigHash` | `keccak256(abi.encode(keccak256("METIS_ROLLUP_CONFIG_DRAFT"), instance, chainId, executionProfile, upgrades[0], upgrades[1], executionGenesis, hasOutbox, outboxInitial, hasSuccessor, successorHeight, successorDomain, keccak256(authority JSON)))` (draft) |
+| `rollupConfigHash` | `keccak256(abi.encode(keccak256("METIS_ROLLUP_CONFIG_V1"), instance, chainId, executionProfile, upgrades[0], upgrades[1], executionGenesis, hasOutbox, outboxInitial, hasSuccessor, successorHeight, successorDomain, keccak256(authority JSON)))` (draft) |
 | `startHeight`, `endHeight` | Parent height + 1, last replayed height |
 | `accumulatorBefore`, `accumulatorAfter` | The Batch replay accumulator before the first and after the last height, stepped per record as Metis `ReplayAccumulator::push` |
-| `historyFactsDigest` | `history_facts_digest` of the L1 sources the replay used. Each is `slot ‖ Beacon block root ‖ execution block hash`, the slot big-endian (draft), sorted. Aggregation authenticates them under a checkpoint registered on L1 |
+| `historyFactsDigest` | `history_facts_digest` of the L1 sources the replay used. Each is `slot ‖ Beacon block root ‖ execution block hash`, the slot big-endian, sorted. Aggregation authenticates them under a checkpoint registered on L1 |
 | `gloasSlot` | First Gloas slot of L1 under the authority (`gloasEpoch` times the preset's slots per epoch), `type(uint64).max` if Gloas is not scheduled. Aggregation reads the checkpoint block as a block of its fork, and authenticates the Beacon block of a fact along the execution headers before it and along Beacon headers from it on |
 | `parent`, `post` | `StateAnchor` of the parent and of the last height: consensus height, BlockID and state root; execution height, block hash and state root; Outbox checkpoint |
 

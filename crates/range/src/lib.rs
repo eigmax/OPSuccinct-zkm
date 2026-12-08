@@ -16,7 +16,7 @@
 //! - the parent state, committed as `parent`;
 //! - the rollup configuration, committed as [`RollupConfig::hash`];
 //! - that the execution block of every L1 source it used is finalized
-//!   Ethereum history. The sources are committed as History Facts (DRAFT, see
+//!   Ethereum history. The sources are committed as History Facts (see
 //!   [`fact`]), and the aggregation guest authenticates each under a
 //!   checkpoint registered on L1. A range proof is sound only together with
 //!   that check.
@@ -44,9 +44,8 @@ use std::collections::BTreeSet;
 #[cfg(feature = "archive")]
 pub mod archive;
 
-/// Domain tag of [`RollupConfig::hash`]. Draft: Metis defines no rollup
-/// configuration hash.
-pub const ROLLUP_CONFIG_TAG: &[u8] = b"METIS_ROLLUP_CONFIG_DRAFT";
+/// Domain tag of [`RollupConfig::hash`], as in `SettlementRange.sol`.
+pub const ROLLUP_CONFIG_TAG: &[u8] = b"METIS_ROLLUP_CONFIG_V1";
 
 /// The Metis network configuration a replay runs under: the Genesis manifest
 /// identity, the execution Genesis height, the Outbox domain schedule and the
@@ -94,8 +93,8 @@ impl RollupConfig {
     /// | `hasSuccessor`, `successorHeight`, `successorDomain` | bool, uint64, bytes32 | The scheduled successor domain (`outboxActivationE`, `successorOutboxDomain`) |
     /// | `keccak256(authority)` | bytes32 | Hash of the exact JSON text of the L1 light-client authority |
     ///
-    /// Thirteen words, 416 bytes. The tag is a draft: Metis defines no rollup
-    /// configuration hash yet.
+    /// Thirteen words, 416 bytes. `rollupConfigHash` of `SettlementRange.sol`
+    /// computes the same.
     pub fn hash(&self) -> B256 {
         let outbox = self.outbox.unwrap_or(Schedule {
             initial: B256::ZERO,
@@ -273,7 +272,7 @@ pub fn bare_history(history: &serde_json::Value) -> serde_json::Value {
 }
 
 /// The History [`Fact`] of an L1 source the replay used, whose finality the
-/// aggregation guest authenticates. DRAFT: Metis has not defined History Facts.
+/// aggregation guest authenticates.
 /// Encoded facts order by slot.
 pub fn fact(source: &Anchor) -> Vec<u8> {
     Fact {
@@ -482,7 +481,7 @@ mod tests {
         };
         assert_eq!(
             config.hash(),
-            b256!("3fc35b684ef2656d66ba33a6287923184e32adf356c4f9d8657ca97228739a1c")
+            b256!("1852e2bb220d243d2d3c025d55858ee3be8a46f975c5b90ea449cea938b1da4a")
         );
 
         // No successor: its flag, height and domain are zero.
@@ -490,7 +489,7 @@ mod tests {
         no_successor.outbox.as_mut().unwrap().successor = None;
         assert_eq!(
             no_successor.hash(),
-            b256!("98fa81c6cb3a077fc02bdd84e4c55156f0af46100adef6fe0d9752808f4a3f12")
+            b256!("2762d2979590812f80d5d0cf8adfa1cb157a66293f187696d14b5cd8091ba74f")
         );
 
         // No Outbox and no Hub upgrade.
@@ -501,7 +500,7 @@ mod tests {
         };
         assert_eq!(
             bare.hash(),
-            b256!("3123eb4e0148565ea839d3eb11bef3dbff24132c5dacac8c8ec5de900c5339c2")
+            b256!("180548cee4e198c406c88f725b201c0265d11082bd61d3d1390b74225f74f3c1")
         );
 
         // Every field is bound, the authority by its exact text.

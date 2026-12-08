@@ -24,8 +24,8 @@
 //!   a finalized Ethereum checkpoint whose ID is committed as
 //!   `historyCheckpointID` (see [`history`]).
 //!
-//! The History Facts encoding and digest are drafts: Metis has not defined
-//! them.
+//! The History Facts encoding and digest are defined here: only the range and
+//! aggregation programs read them.
 use alloy_primitives::{Address, B256, keccak256};
 use alloy_sol_types::{SolValue, sol};
 use anyhow::{Context, Result, anyhow, ensure};
@@ -163,8 +163,8 @@ pub struct AggregationInput {
 pub const BATCHES_TAG: &[u8] = b"METIS_BATCHES_V1";
 pub const REPLAYS_TAG: &[u8] = b"METIS_REPLAYS_V1";
 
-/// Draft domain of [`history_facts_digest`], until Metis defines History Facts.
-pub const HISTORY_FACTS_TAG: &[u8] = b"METIS_HISTORY_FACTS_DRAFT";
+/// Domain of [`history_facts_digest`].
+pub const HISTORY_FACTS_TAG: &[u8] = b"METIS_HISTORY_FACTS_V1";
 
 /// Commitment to the ordered per-Batch values of one settlement, as
 /// `L1Settlement.acceptRange` computes `batch` and `replay`: the
@@ -191,7 +191,7 @@ pub fn replay_init(network: B256, start: u64, end: u64, parent_block_id: B256) -
     keccak256(preimage)
 }
 
-/// Draft digest of a list of encoded [`Fact`]s: `keccak256(abi.encode(keccak256(tag), facts))`.
+/// Digest of a list of encoded [`Fact`]s: `keccak256(abi.encode(keccak256(tag), facts))`.
 pub fn history_facts_digest(facts: &[Vec<u8>]) -> B256 {
     let facts: Vec<alloy_primitives::Bytes> = facts.iter().map(|f| f.clone().into()).collect();
     keccak256((keccak256(HISTORY_FACTS_TAG), facts).abi_encode_params())
