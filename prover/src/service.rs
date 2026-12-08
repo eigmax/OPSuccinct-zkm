@@ -85,6 +85,12 @@ impl Service {
         if config.backend == Backend::Network {
             network.check(config.aggregation_mode)?;
         }
+        if config.backend == Backend::Spool {
+            anyhow::ensure!(
+                config.spool_dir.is_some(),
+                "the spool backend needs SPOOL_DIR"
+            );
+        }
         let l1 = ProviderBuilder::new()
             .connect(&config.l1_rpc)
             .await?
@@ -126,6 +132,7 @@ impl Service {
                     c.backend,
                     c.aggregation_mode,
                     &network,
+                    c.spool_dir.as_deref(),
                     [&c.da_elf, &c.range_elf, &c.aggregation_elf],
                 )
             })
@@ -725,20 +732,6 @@ fn request_facts(r: &Request) -> Result<Vec<Vec<u8>>> {
 }
 
 /// Build the input of `request`, prove it and store the result.
-async fn prove(ctx: Arc<Shared>, request: Request) -> Result<()> {
-    let started = std::time::Instant::now();
-    let (stdin, facts, subproofs) = input(&ctx, &request)
-        .await
-        .map_err(|e| e.context(InputUnavailable))?;
-    prove_input(ctx, request, started, stdin, facts, subproofs).await
-}
-
-async fn input(ctx: &Shared, request: &Request) -> Result<Input> {
-    Ok(match request.req_type {
-        RequestType::Da => (da_stdin(ctx, request).await?, None, vec![]),
-        RequestType::State => {
-            let (stdin, facts) = state_stdin(ctx, request).await?;
-            (stdin, Some(facts), vec![])
 /// Marks an error of building a proof's input: the L1 or Metis node did not
 /// serve what the input needs, for example state it has pruned. Such a
 /// failure is retried without counting against `MAX_ATTEMPTS`, and the next
@@ -754,6 +747,20 @@ impl std::fmt::Display for InputUnavailable {
 
 impl std::error::Error for InputUnavailable {}
 
+async fn prove(ctx: Arc<Shared>, request: Request) -> Result<()> {
+    let started = std::time::Instant::now();
+    let (stdin, facts, subproofs) = input(&ctx, &request)
+        .await
+        .map_err(|e| e.context(InputUnavailable))?;
+    prove_input(ctx, request, started, stdin, facts, subproofs).await
+}
+
+async fn input(ctx: &Shared, request: &Request) -> Result<Input> {
+    Ok(match request.req_type {
+        RequestType::Da => (da_stdin(ctx, request).await?, None, vec![]),
+        RequestType::State => {
+            let (stdin, facts) = state_stdin(ctx, request).await?;
+            (stdin, Some(facts), vec![])
         }
         RequestType::Aggregation => {
             let (stdin, subproofs) = aggregation_stdin(ctx, request).await?;

@@ -115,6 +115,7 @@ cargo run --release -p metis-prover --bin prover
 | `mock` | None: every guest is only executed, and the proofs are placeholders |
 | `cpu`, `cuda` | Ziren SDK, in this process |
 | `network` | A Ziren proving network. The service sets the programs up locally for their keys, sends each program with its input, and polls for the proof |
+| `spool` | Another process, through a directory: the service writes each request under `SPOOL_DIR` and reads the proof back from there |
 
 DA and state proofs are compressed; the aggregation proof is
 `AGGREGATION_PROOF_MODE` (`groth16` or `plonk`). All settings:
@@ -141,6 +142,31 @@ NETWORK_PROOF_TIMEOUT_SECS=3600  # optional: give up on one proof, then retry
 - `MAX_CONCURRENT_PROOFS` bounds the requests in flight. The compressed DA
   and state proofs go to the network inside the aggregation request, as its
   recursion inputs.
+
+The spool backend is for a machine whose GPUs are given only to scheduled
+jobs that have no network access. The service runs where it reaches the
+nodes and the database; the job proves:
+
+```sh
+PROVER_BACKEND=spool
+SPOOL_DIR=/shared/spool          # seen by the service and by the job
+NETWORK_PROOF_TIMEOUT_SECS=3600  # optional: withdraw an unanswered request
+```
+
+```sh
+# In the job. Proves every request that is ready; --watch keeps waiting.
+spool-prove --backend cuda --watch /shared/spool
+```
+
+- A request is a directory holding `program.elf`, `stdin.bin`, `kind`
+  (`compressed`, `groth16` or `plonk`) and, written last, `ready`. The
+  answer is `proof.bin` or `error.txt`.
+- `spool-prove` needs what the SDK backend needs: for `cuda` a reachable GPU
+  server (`CUDA_RUN_DOCKER=0` and `CUDA_ENDPOINT` when it cannot start the
+  container itself), and for Groth16 or PLONK the circuit artifacts of the
+  SDK version under `~/.zkm/circuits`, present beforehand when the job
+  cannot download them.
+- The service still sets the programs up locally, for their keys.
 
 ## Changing the proof configuration
 

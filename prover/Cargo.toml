@@ -11,6 +11,10 @@ publish = false
 name = "prover"
 path = "bin/prover.rs"
 
+[[bin]]
+name = "spool-prove"
+path = "bin/spool_prove.rs"
+
 [dependencies]
 metis-da = { path = "../crates/da", features = ["prove"] }
 metis-range = { path = "../crates/range" }

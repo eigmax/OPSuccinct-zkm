@@ -70,6 +70,10 @@ pub struct Config {
     /// request it again. Unset waits without limit.
     #[arg(long = "network-proof-timeout", env = "NETWORK_PROOF_TIMEOUT_SECS")]
     pub network_proof_timeout_secs: Option<u64>,
+    /// Spool backend: directory the requests are written to and the proofs
+    /// read from. `NETWORK_PROOF_TIMEOUT_SECS` bounds a spooled proof too.
+    #[arg(long, env = "SPOOL_DIR")]
+    pub spool_dir: Option<std::path::PathBuf>,
     /// Guest ELFs, as built by `guest/build.sh`.
     #[arg(
         long,
