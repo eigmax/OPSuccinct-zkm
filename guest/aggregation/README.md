@@ -151,7 +151,7 @@ Cost in the Ziren executor: about 12,000 cycles per trie node, 70,000 to
 75,000 for a storage proof of 6 nodes. A Batch of 133 blobs published 6 at a
 time adds about 1.8 million cycles, and a settlement of 16 such Batches costs
 under 40 million in all. Tested on synthetic tries and on `eth_getProof`
-responses of anvil; not on proofs of geth or reth.
+responses of anvil, geth and reth.
 
 ## Output
 

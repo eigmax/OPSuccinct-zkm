@@ -32,7 +32,9 @@ in-memory state.
 >   two Batches in one settlement under a checkpoint after Gloas, were
 >   indexed, checked and settled; the service waited for that checkpoint
 >   while the registered one was older than the publications. `eth_getProof`
->   of reth has not been tried.
+>   of reth v2.12.0 was compared on the blocks of that chain before Gloas:
+>   byte-identical to geth's, and the witness built from it authenticates.
+>   That reth version could not import the blocks after Gloas.
 > - A state proof that does not start at Genesis resumes from two openings of
 >   the parent's state, which it takes from `metis_getReplayResume`. That
 >   method is on `feat/multi-batch-settlement` only.
@@ -84,7 +86,7 @@ upgrading a program retires the old rows.
 | Data | From |
 | --- | --- |
 | Batches, publications, checkpoints, Accepted cursor | L1 execution RPC (`L1_RPC`) |
-| Publication witness | `L1_RPC` `eth_getProof` of the settlement at the checkpoint's execution block: its account, `batchBlobCount` of each Batch and `publications` of each chosen publication, 100 storage keys per request. That block is finalized and can be older than the state a default node keeps, so `L1_RPC` must be an archive node or keep enough state history. The aggregation check verifies every proof |
+| Publication witness | `L1_RPC` `eth_getProof` of the settlement at the checkpoint's execution block: its account, `batchBlobCount` of each Batch and `publications` of each chosen publication, 100 storage keys per request. That block is finalized and can be older than the state a default node keeps, so `L1_RPC` must be an archive node or keep enough state history. reth answers `eth_getProof` only for the newest block by default (error 4444, `distance to target block exceeds maximum proof window`): start it with `--rpc.eth-proof-window` set to cover the oldest checkpoint a settlement may use. The aggregation check verifies every proof |
 | History witness | Checkpoint block: Beacon API `/eth/v1/beacon/headers/{slot}` and `/eth/v1/beacon/light_client/bootstrap/{root}`. Execution headers from the checkpoint's execution block down to the oldest L1 source: `L1_RPC` `eth_getBlockByHash`, `eth_getBlockByNumber`. Beacon header per source before Gloas: `/eth/v1/beacon/headers/{root}`. From Gloas on, the Beacon headers from the checkpoint down to the oldest source, by the same endpoint. The registry's `network`, `instance`, `historyProfile`: `L1_RPC`. The aggregation check verifies every hash |
 | Blobs | Beacon API (`L1_BEACON_RPC`) `/eth/v1/beacon/blobs/{root}`; every blob's KZG commitment is recomputed and must hash to the wanted versioned hash |
 | Records, witnesses, L1 History, published and pending L1 sources, Genesis files | Metis node (`METIS_RPC`): `metis_getReplayInput`, `metis_getReplayWitness`, `metis_getReplayResume`, `metis_getReplayConfig` |
