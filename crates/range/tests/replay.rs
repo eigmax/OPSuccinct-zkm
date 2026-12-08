@@ -4,7 +4,7 @@
 //! metis 2b01375.
 use alloy_primitives::B256;
 use alloy_sol_types::SolValue;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use metis_aggregation::{
     AggregationInput, Fact, HistoryWitness, aggregate_proofs, authenticate_history,
     history::checkpoint_id, replay_init, witness,
@@ -598,4 +598,100 @@ fn domain(tag: &[u8]) -> [u8; 32] {
     let mut out = [0; 32];
     out[..tag.len()].copy_from_slice(tag);
     out
+}
+
+/// The openings a Metis node exports at each height of the archive
+/// (`metis_getReplayResume`): the published L1 source leaf under the
+/// consensus root, and L1Origin's latest record under the execution root.
+fn exported_resume(
+    parent: u64,
+    replay: &metis_execution_stf::replay::RangeReplay,
+) -> Result<Start> {
+    let all: serde_json::Value =
+        serde_json::from_str(include_str!("data/source-history-resume.json"))?;
+    let bytes = |v: &serde_json::Value| -> Result<Vec<u8>> {
+        Ok(v.as_str()
+            .context("not a string")?
+            .parse::<alloy_primitives::Bytes>()?
+            .to_vec())
+    };
+    let at = &all[parent.to_string()];
+    let Start::Resume(mut resume) = archive().resume(parent, replay)? else {
+        unreachable!()
+    };
+    resume.source_frontier = bytes(&at["sourceFrontier"])?;
+    resume.origin_nodes = at["originNodes"]
+        .as_array()
+        .context("no origin nodes")?
+        .iter()
+        .map(bytes)
+        .collect::<Result<_>>()?;
+    Ok(Start::Resume(resume))
+}
+
+/// A range resumed where no source is pending, whose heights supply no
+/// History, still commits the L1 source its parent publishes. Without that
+/// Fact it would commit none, and the checkpoint of its settlement would
+/// authenticate nothing.
+///
+/// The witness of the next height does not open the source leaf here, so
+/// the openings are the ones the node exports at the parent.
+#[test]
+fn resumed_range_without_history_keeps_parent_fact() -> Result<()> {
+    let a = archive();
+    let parent = LAST - 1;
+    let (cursor, _) = a.replay_to(parent)?;
+    assert!(
+        cursor.pending().is_none(),
+        "a source is pending at the parent"
+    );
+    let before = B256::repeat_byte(1);
+    let input = input(exported_resume(parent, &cursor)?, LAST..=LAST, before)?;
+    assert!(input.heights.iter().all(|h| h.history.is_none()));
+
+    let out = replay(&input)?;
+    assert_eq!(out.facts, vec![metis_range::fact(cursor.published())]);
+    assert_eq!(
+        out.public_values.historyFactsDigest,
+        metis_aggregation::history_facts_digest(&out.facts)
+    );
+
+    // The same range from the witness of the next height cannot start.
+    let mut from_witness = input.clone();
+    from_witness.start = a.resume(parent, &cursor)?;
+    assert_eq!(
+        replay(&from_witness).unwrap_err().to_string(),
+        "missing native witness path"
+    );
+
+    // A source the parent does not publish is rejected under the exported opening.
+    let mut other = input;
+    let Start::Resume(resume) = &mut other.start else {
+        unreachable!()
+    };
+    resume.published.slot += 1;
+    assert!(replay(&other).is_err());
+    Ok(())
+}
+
+/// With the exported openings a replay resumes after every height of the
+/// archive, and ends where the replay from Genesis does.
+#[test]
+fn resumes_after_every_height() -> Result<()> {
+    let a = archive();
+    let whole = &whole().public_values;
+    for parent in 1..LAST {
+        let (cursor, pending) = a.replay_to(parent)?;
+        let mut input = input(
+            exported_resume(parent, &cursor)?,
+            parent + 1..=LAST,
+            B256::repeat_byte(1),
+        )?;
+        if cursor.pending().is_some() && input.heights[0].history.is_none() {
+            input.heights[0].history = pending;
+        }
+        let out = replay(&input)?;
+        assert_eq!(out.public_values.post, whole.post, "resumed after {parent}");
+    }
+    Ok(())
 }
