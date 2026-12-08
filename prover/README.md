@@ -94,21 +94,25 @@ settings: `cargo run -p metis-prover --bin prover -- --help`.
 
 `L1Settlement` stores proof configurations by name; the service proves and
 settles under `PROOF_CONFIG_NAME` (default
-`keccak256("metis_genesis_proof_config")`, the one set at initialization). A
+`keccak256("metis_genesis_proof_config")`, the one approved at
+initialization). A
 rebuilt guest, a new Ziren version or a changed network configuration (Hub
 upgrade heights, Outbox schedule, L1 authority) gives other keys or another
 rollup config hash, and needs a new configuration:
 
 1. Start the service with the new ELFs. It logs its four values as `programs
    set up` and, with a real backend, stops if they differ from the named
-   configuration, or if the name is not set.
-2. The settlement Owner adds them under a new name (`addProofConfig`).
+   configuration, or if the name is not approved.
+2. The settlement's upgrade owner approves them under a new name
+   (`approveProofConfig`, through the proxy admin) and gives the old
+   configuration a retirement time. The settlement Owner cannot change a
+   configuration, and at most two are accepted at a time.
 3. Start the service with `PROOF_CONFIG_NAME` set to that name, then stop the
    old one. Requests are keyed by the program keys and rollup config hash, so
    work done under the old ones is not reused; unsettled Batches are proven
    again.
-4. The Owner deletes the old configuration (`deleteProofConfig`). Until then
-   proofs of the old guests still settle.
+4. From the retirement time on (`proofConfigRetiresAt`), proofs of the old
+   guests are rejected. Until then they still settle.
 
 Commands are in Metis `docs/guides/da-settlement.md`, "Rolling Out a Proof
 Configuration".
