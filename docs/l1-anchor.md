@@ -280,6 +280,15 @@ On Metis `source-history`, in the Ziren executor:
 
 `Finality` is not in Metis yet (see the [range guest](../guest/range/)).
 
+## The checkpoint block's state
+
+The checkpoint's execution header, the first of the chain above, also gives
+the L1 state root. The aggregation guest uses it once more: it proves there
+that every Batch of the settlement is registered and published in
+`L1Settlement`'s storage, so `acceptRange` needs no Manifest. See
+[Registrations and publications](../guest/aggregation/README.md#registrations-and-publications).
+For this the checkpoint must not be older than the last publication either.
+
 ## Witness and cost
 
 The prover service builds the witness

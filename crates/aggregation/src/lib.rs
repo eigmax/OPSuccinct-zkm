@@ -26,17 +26,19 @@
 //!
 //! The History Facts encoding and digest are drafts: Metis has not defined
 //! them.
-use alloy_primitives::{B256, keccak256};
+use alloy_primitives::{Address, B256, keccak256};
 use alloy_sol_types::{SolValue, sol};
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use metis_da::DaPublicValues;
 use serde::{Deserialize, Serialize};
 
 pub mod history;
+pub mod publication;
 #[cfg(feature = "witness")]
 pub mod witness;
 mod words;
 pub use history::{Fact, HistoryWitness, authenticate_history};
+pub use publication::{PublicationWitness, authenticate_publications};
 pub use words::{decode_da, decode_range};
 
 sol! {
@@ -68,6 +70,8 @@ sol! {
     struct SettlementPublicValues {
         bytes32 network;
         bytes32 instance;
+        /// The `L1Settlement` whose storage registers and publishes the Batches.
+        address settlement;
         bytes32 profile;
         bytes32 batch;
         bytes32 replay;
@@ -148,6 +152,11 @@ pub struct AggregationInput {
     /// The finalized checkpoint and what authenticates the merged facts
     /// under it.
     pub history: HistoryWitness,
+    /// Address of the `L1Settlement`; committed as `settlement`.
+    pub settlement: [u8; 20],
+    /// What authenticates the Batches as registered and published in its
+    /// storage, under the state root of the checkpoint L1 block.
+    pub publications: PublicationWitness,
 }
 
 /// Fold tags of `L1Settlement.acceptRange` (metis `SettlementRange.sol`).
@@ -246,7 +255,25 @@ pub fn check_anchors(parent: &StateAnchor, post: &StateAnchor) -> Result<()> {
 /// those exact public values, and panic if there is none.
 pub fn aggregate(
     input: &AggregationInput,
+    verify: impl FnMut(&[u32; 8], &[u8]),
+) -> Result<SettlementPublicValues> {
+    run(input, verify, true)
+}
+
+/// [`aggregate`] without the registration and publication of the Batches:
+/// what the sub-proofs and the history prove on their own. Not a settlement;
+/// for tests on an L1 whose state is not at hand.
+pub fn aggregate_proofs(
+    input: &AggregationInput,
+    verify: impl FnMut(&[u32; 8], &[u8]),
+) -> Result<SettlementPublicValues> {
+    run(input, verify, false)
+}
+
+fn run(
+    input: &AggregationInput,
     mut verify: impl FnMut(&[u32; 8], &[u8]),
+    publications: bool,
 ) -> Result<SettlementPublicValues> {
     ensure!(!input.da.is_empty(), "no Batch");
     ensure!(!input.ranges.is_empty(), "no range proof");
@@ -381,17 +408,37 @@ pub fn aggregate(
     merged.dedup();
     let checkpoint = authenticate_history(&input.history, &merged, gloas_slot)?;
 
-    // 7. The settled transition as a whole.
+    // 7. Every Batch is registered and published in the settlement's storage,
+    // as of the checkpoint L1 block, whose header the history authenticated.
+    let settlement = Address::from(input.settlement);
+    if publications {
+        let block = input
+            .history
+            .headers
+            .first()
+            .context("no checkpoint L1 block header")?;
+        let ids: Vec<B256> = das.iter().map(|d| d.batch).collect();
+        authenticate_publications(
+            &input.publications,
+            publication::state_root(block)?,
+            settlement,
+            instance,
+            &ids,
+        )?;
+    }
+
+    // 8. The settled transition as a whole.
     let (parent, post) = (&ranges[0].parent, &ranges[ranges.len() - 1].post);
     check_anchors(parent, post)?;
 
-    // 8. Output.
+    // 9. Output.
     let fold = |tag, field: fn(&DaPublicValues) -> B256| {
         chain_digest(tag, &das.iter().map(field).collect::<Vec<_>>()).expect("at least one Batch")
     };
     Ok(SettlementPublicValues {
         network,
         instance,
+        settlement,
         profile,
         batch: fold(BATCHES_TAG, |d| d.batch),
         replay: fold(REPLAYS_TAG, |d| d.replay),

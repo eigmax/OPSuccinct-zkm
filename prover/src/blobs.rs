@@ -42,6 +42,11 @@ impl Beacon {
         })
     }
 
+    /// The slot of the L1 block with timestamp `time`.
+    pub fn slot_at(&self, time: u64) -> u64 {
+        (time - self.genesis_time) / self.seconds_per_slot
+    }
+
     pub async fn get(&self, path: &str) -> Result<Value> {
         Ok(self
             .client
@@ -65,7 +70,7 @@ impl Beacon {
         let mut found: HashMap<B256, Vec<u8>> = HashMap::new();
         let mut slots: Vec<u64> = publications
             .iter()
-            .map(|p| (p.l1_block_time as u64 - self.genesis_time) / self.seconds_per_slot)
+            .map(|p| self.slot_at(p.l1_block_time as u64))
             .collect();
         slots.sort_unstable();
         slots.dedup();

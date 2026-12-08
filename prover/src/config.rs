@@ -86,8 +86,8 @@ pub struct Config {
     /// Settle once this many contiguous Batches are proven.
     #[arg(long, env = "MIN_SETTLEMENT_BATCHES", default_value_t = 1)]
     pub min_settlement_batches: usize,
-    /// Most Batches per settlement. The contract sets no cap: this keeps the
-    /// settlement transaction within L1's gas and size limits.
+    /// Most Batches per settlement. The contract sets no cap and the
+    /// transaction does not grow with them: this bounds the aggregation proof.
     #[arg(long, env = "MAX_SETTLEMENT_BATCHES", default_value_t = 16)]
     pub max_settlement_batches: usize,
     /// Settle fewer than `MIN_SETTLEMENT_BATCHES` when the oldest unsettled

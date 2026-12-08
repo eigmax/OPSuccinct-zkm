@@ -12,9 +12,7 @@
 use crate::{
     blobs::Beacon,
     config::Config,
-    contracts::{
-        BatchManifest, IDevelopmentProofFixtures, IL1Settlement, StateAnchor, settlement_claim,
-    },
+    contracts::{IDevelopmentProofFixtures, IL1Settlement, StateAnchor, settlement_claim},
     db::{Batch, Commitments, Db, Request, RequestMode, RequestStatus, RequestType},
     inputs::{self, BatchInfo, Settlement},
     l1::{Indexer, cover},
@@ -480,6 +478,31 @@ impl Service {
             );
             return Ok(());
         }
+        // Nor older than any publication of the Batches: the proof reads
+        // their registrations and publications in the state of its block.
+        // From Gloas on that is the block below the checkpoint's.
+        let authority =
+            serde_json::from_str(&self.ctx.rollup.authority).context("authority JSON")?;
+        let gloas = metis_range::gloas_slot(&authority)?;
+        let mut published = None;
+        for b in &proven {
+            let manifest = metis_da::Manifest::abi_decode(&b.manifest)?;
+            let pubs = db.publications(B256::from_slice(&b.batch_id)).await?;
+            let chosen = cover(&manifest.blobVersionedHashes, &pubs)
+                .context("publications no longer cover the Batch")?;
+            for p in chosen {
+                published = published.max(Some(self.ctx.beacon.slot_at(p.l1_block_time as u64)));
+            }
+        }
+        if published.is_some_and(|slot| !state_includes(checkpoint.slot, slot, gloas)) {
+            warn!(
+                checkpoint = %checkpoint.id,
+                slot = checkpoint.slot,
+                published,
+                "history checkpoint is older than the newest publication; waiting for a later one"
+            );
+            return Ok(());
+        }
         let end = proven.last().expect("non-empty").end_height as u64;
         self.ask(
             RequestType::Aggregation,
@@ -575,28 +598,11 @@ impl Service {
             return Ok(());
         }
 
-        let mut manifests = Vec::new();
-        let mut lengths = Vec::new();
-        for id in request.batch_ids() {
-            let b = ctx.db.batch(id).await?;
-            let manifest = BatchManifest::abi_decode(&b.manifest)?;
-            let pubs = ctx.db.publications(id).await?;
-            let chosen = cover(&manifest.blobVersionedHashes, &pubs)
-                .context("publications no longer cover the Batch")?;
-            lengths.push(
-                chosen
-                    .iter()
-                    .map(|p| p.versioned_hashes.len() as u32)
-                    .collect::<Vec<_>>(),
-            );
-            manifests.push(manifest);
-        }
-
         // The bytes the settlement will verify the proof over: its own
-        // identity and current anchor, the Batches, the claim and the named
-        // configuration's values.
+        // identity and current anchor, the claim and the named configuration's
+        // values.
         let values = IL1Settlement::new(ctx.settlement_address, &ctx.l1)
-            .proofPublicValues(ctx.config.proof_config_name, guest.batch, claim.clone())
+            .proofPublicValues(ctx.config.proof_config_name, claim.clone())
             .call()
             .await?;
         let proof = match &self.pinner {
@@ -629,7 +635,7 @@ impl Service {
                 ensure!(
                     values.as_ref() == guest.abi_encode().as_slice(),
                     "the settlement would verify other public values than the proof commits: \
-                     another network, instance, profile, parent anchor, Batch set or proof configuration"
+                     another network, instance, settlement, profile, parent anchor or proof configuration"
                 );
                 Bytes::from(onchain_proof(
                     request
@@ -640,13 +646,7 @@ impl Service {
             }
         };
         let contract = IL1Settlement::new(ctx.settlement_address, &self.sender);
-        let call = contract.acceptRange(
-            ctx.config.proof_config_name,
-            manifests,
-            lengths,
-            claim,
-            proof,
-        );
+        let call = contract.acceptRange(ctx.config.proof_config_name, claim, proof);
         call.call().await.context("acceptRange would revert")?;
         let receipt = call.send().await?.get_receipt().await?;
         ensure!(
@@ -673,6 +673,18 @@ pub fn same_source_prefix(manifests: &[&[u8]]) -> Result<usize> {
         }
     }
     Ok(manifests.len())
+}
+
+/// Whether the L1 state the checkpoint at slot `checkpoint` proves holds what
+/// the block of slot `slot` wrote. Before Gloas a checkpoint proves its own
+/// block's execution state; from Gloas on, that of the last block executed
+/// before it.
+pub fn state_includes(checkpoint: u64, slot: u64, gloas_slot: u64) -> bool {
+    if checkpoint >= gloas_slot {
+        slot < checkpoint
+    } else {
+        slot <= checkpoint
+    }
 }
 
 pub fn state_ranges(start: u64, end: u64, size: u64) -> Vec<(u64, u64)> {
@@ -846,6 +858,8 @@ async fn aggregation_stdin(
         ranges: vec![],
         facts: vec![],
         history: Default::default(),
+        settlement: ctx.config.settlement_address.into(),
+        publications: Default::default(),
     };
     let checkpoint = B256::from(
         request
@@ -906,6 +920,42 @@ async fn aggregation_stdin(
     )
     .await
     .context("history witness")?;
+    // The registrations and publications of the Batches, in the state of the
+    // checkpoint's execution block.
+    let number =
+        crate::history::block_number(&ctx.l1, input.history.checkpoint.execution.into()).await?;
+    let mut published = Vec::new();
+    for id in request.batch_ids() {
+        let b = ctx.db.batch(id).await?;
+        let manifest = metis_da::Manifest::abi_decode(&b.manifest)?;
+        // Only what that block's state holds.
+        let pubs: Vec<_> = ctx
+            .db
+            .publications(id)
+            .await?
+            .into_iter()
+            .filter(|p| p.l1_block_number as u64 <= number)
+            .collect();
+        let chosen = cover(&manifest.blobVersionedHashes, &pubs)
+            .context("publications at the checkpoint block do not cover the Batch")?;
+        published.push(crate::publications::Published {
+            batch_id: id,
+            manifest: b.manifest,
+            publications: chosen
+                .iter()
+                .map(|p| {
+                    (
+                        B256::from_slice(&p.publication_id),
+                        p.versioned_hashes.len() as u32,
+                    )
+                })
+                .collect(),
+        });
+    }
+    input.publications =
+        crate::publications::witness(&ctx.l1, ctx.config.settlement_address, number, &published)
+            .await
+            .context("publication witness")?;
     // Admission: the sub-proofs must join up before the expensive proof.
     let expected = aggregate(&input, |_, _| {}).context("sub-proofs do not aggregate")?;
     ensure!(
@@ -968,6 +1018,20 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_state_holds_publications_up_to_its_executed_block() {
+        const GLOAS: u64 = 100;
+        // Before Gloas: the checkpoint's own block.
+        assert!(state_includes(50, 49, GLOAS));
+        assert!(state_includes(50, 50, GLOAS));
+        assert!(!state_includes(50, 51, GLOAS));
+        // From Gloas on: the block before the checkpoint's.
+        assert!(state_includes(100, 99, GLOAS));
+        assert!(!state_includes(100, 100, GLOAS));
+        assert!(state_includes(120, 119, GLOAS));
+        assert!(!state_includes(120, 120, GLOAS));
+    }
+
+    #[test]
     fn block_id_domain_is_the_profile_value() {
         // Metis genesis/profile.json "BlockIDDomain".
         let profile: B256 = "0x4d455449535f424c4f434b5f4944000000000000000000000000000000000000"
@@ -995,6 +1059,7 @@ mod tests {
         let guest = metis_aggregation::SettlementPublicValues {
             network: B256::repeat_byte(0x10),
             instance: B256::repeat_byte(0x11),
+            settlement: alloy_primitives::Address::repeat_byte(0x19),
             profile: B256::repeat_byte(0x12),
             batch: B256::repeat_byte(0x13),
             replay: B256::repeat_byte(0x14),
@@ -1008,13 +1073,14 @@ mod tests {
         let claim = settlement_claim(&guest);
         // Same encoding as Metis's `SettlementClaim` built field by field.
         let expected = (
+            guest.batch,
             guest.replay,
             guest.historyCheckpointID,
             StateAnchor::from(guest.post.clone()),
         )
             .abi_encode_params();
         assert_eq!(claim.abi_encode(), expected);
-        assert_eq!(claim.abi_encode().len(), 12 * 32);
+        assert_eq!(claim.abi_encode().len(), 13 * 32);
         assert_eq!(metis_aggregation::StateAnchor::from(claim.post), guest.post);
     }
 }

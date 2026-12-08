@@ -11,14 +11,14 @@ in-memory state (`docs/zkop/zk-metis-v5.md` §7.6–7.8).
 >
 > - It needs Metis contracts from
 >   [`felicityin/metis` `feat/multi-batch-settlement`](https://github.com/felicityin/metis/tree/feat/multi-batch-settlement)
->   (`acceptRange` without KZG openings, up to 16 Batches) and a Metis node
+>   (`acceptRange` with the claim and the proof only) and a Metis node
 >   with the replay-input RPC of `feat/replay-input-rpc`. Neither is in Metis yet.
 > - `acceptRange` takes a proof configuration name (`PROOF_CONFIG_NAME`) and
->   a claim: the replay commitment, history checkpoint and post anchor.
->   `L1Settlement` builds the rest of the 11 fields the aggregation guest
->   commits from its own state (`proofPublicValues`): its network, instance and
->   profile, its current anchor as the parent, the commitment to the submitted
->   Batches, and the named configuration's rollup config hash and range and DA
+>   a claim: the batch and replay commitments, history checkpoint and post
+>   anchor. `L1Settlement` builds the rest of the 12 fields the aggregation
+>   guest commits from its own state (`proofPublicValues`): its network,
+>   instance, address and profile, its current anchor as the parent, and the
+>   named configuration's rollup config hash and range and DA
 >   key commitments. It verifies them under the configuration's
 >   `aggregationVkey`. Before sending a real proof the service checks that
 >   these bytes are the ones the proof commits. With a real
@@ -26,9 +26,21 @@ in-memory state (`docs/zkop/zk-metis-v5.md` §7.6–7.8).
 >   differ from the configuration's. Mock mode pins those bytes on Metis's
 >   `DevelopmentProofFixtures`; a real proof has not been run through
 >   `acceptRange` yet.
-> - The history witness has not been fetched from a live Beacon node yet: it
->   relies on the node serving `light_client/bootstrap` for the checkpoint's
->   block root.
+> - The transaction carries no Manifest: the aggregation guest proves the
+>   registrations and publications of the Batches in the settlement's storage
+>   at the checkpoint's L1 block. Run in mock mode against geth v1.17.11 and
+>   Prysm (minimal preset, checkpoint at the first Gloas slot): one Batch from
+>   Genesis was indexed, checked and settled. `eth_getProof` of reth has not
+>   been tried.
+> - Only a settlement starting at Genesis can be proven against a node today.
+>   A state proof starting later resumes from the `L1_ANCHOR` opening in the
+>   next height's witness, which the node's witness holds only when that
+>   height updates the L1 source. On the devnet history every resume failed
+>   with `missing native witness path`, so a settlement of several Batches has
+>   not been run through the service.
+> - The history witness relies on the Beacon node serving
+>   `light_client/bootstrap` for the checkpoint's block root. Fetched from
+>   Prysm in the run above; other clients have not been tried.
 > - L1 is scanned only up to the `safe` (or `finalized`) block; there is no
 >   reorg rollback.
 
@@ -48,7 +60,10 @@ Every `LOOP_INTERVAL` seconds:
 5. **Ask for an aggregation** once `MIN_SETTLEMENT_BATCHES` leading Batches
    are proven (or the oldest has waited `MAX_SETTLEMENT_DELAY`), naming the
    latest registered checkpoint. It waits while that checkpoint is older than
-   the newest L1 source the state proofs used.
+   the newest L1 source the state proofs used, or than the newest publication
+   of the Batches: the proof reads the publications in the state the
+   checkpoint proves, its own block's before Gloas and the block below it
+   from Gloas on. A group ends where the source protocol profile changes.
 6. **Prove** queued requests while fewer than `MAX_CONCURRENT_PROOFS` run,
    aggregations first. Each input is first checked natively (DA check, state
    replay, aggregation), so a bad Batch never reaches the prover.
@@ -67,6 +82,7 @@ upgrading a program retires the old rows.
 | Data | From |
 | --- | --- |
 | Batches, publications, checkpoints, Accepted cursor | L1 execution RPC (`L1_RPC`) |
+| Publication witness | `L1_RPC` `eth_getProof` of the settlement at the checkpoint's execution block: its account, `batchBlobCount` of each Batch and `publications` of each chosen publication, 100 storage keys per request. That block is finalized and can be older than the state a default node keeps, so `L1_RPC` must be an archive node or keep enough state history. The aggregation check verifies every proof |
 | History witness | Checkpoint block: Beacon API `/eth/v1/beacon/headers/{slot}` and `/eth/v1/beacon/light_client/bootstrap/{root}`. Execution headers from the checkpoint's execution block down to the oldest L1 source: `L1_RPC` `eth_getBlockByHash`, `eth_getBlockByNumber`. Beacon header per source before Gloas: `/eth/v1/beacon/headers/{root}`. From Gloas on, the Beacon headers from the checkpoint down to the oldest source, by the same endpoint. The registry's `network`, `instance`, `historyProfile`: `L1_RPC`. The aggregation check verifies every hash |
 | Blobs | Beacon API (`L1_BEACON_RPC`) `/eth/v1/beacon/blobs/{root}`; every blob's KZG commitment is recomputed and must hash to the wanted versioned hash |
 | Records, witnesses, L1 History, published and pending L1 sources, Genesis files | Metis node (`METIS_RPC`): `metis_getReplayInput`, `metis_getReplayWitness`, `metis_getReplayConfig` |
@@ -122,4 +138,7 @@ Configuration".
 ```sh
 cargo test -p metis-prover                    # unit tests
 TEST_DATABASE_URL=postgres://... cargo test -p metis-prover --test db
+# Publication witness of a deployed L1Settlement, from a live execution node:
+METIS_LIVE_L1=http://... METIS_LIVE_SETTLEMENT=0x... \
+    cargo test -p metis-prover --lib live_publication_witness -- --ignored --nocapture
 ```

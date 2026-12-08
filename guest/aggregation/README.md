@@ -2,7 +2,8 @@
 
 One Ziren proof per settlement (`docs/zkop/zk-metis-v5.md` §7.4). It verifies
 the DA proofs of m >= 1 contiguous Batches and the range proofs covering them,
-checks that they join up, and commits the `SettlementProofValues` that Metis
+checks that they join up and that every Batch is registered and published in
+the settlement's storage, and commits the `SettlementProofValues` that Metis
 `L1Settlement.acceptRange` verifies.
 
 > **Not production-ready.**
@@ -18,6 +19,7 @@ checks that they join up, and commits the `SettlementProofValues` that Metis
 | --- | --- |
 | Checks, input and public values | [`crates/aggregation`](../../crates/aggregation/src/lib.rs) |
 | L1 history authentication | [`crates/aggregation/src/history.rs`](../../crates/aggregation/src/history.rs) |
+| Batch registrations and publications | [`crates/aggregation/src/publication.rs`](../../crates/aggregation/src/publication.rs) |
 | History witness from node responses | [`crates/aggregation/src/witness.rs`](../../crates/aggregation/src/witness.rs) (feature `witness`) |
 | Guest entrypoint | [`src/main.rs`](src/main.rs) |
 | Execution in the Ziren executor | [`host`](../../host/bin/execute_aggregation.rs) `execute-aggregation` |
@@ -113,6 +115,41 @@ size (about 620 bytes), so about 5 million for 400 L1 blocks below the
 checkpoint and 90 million for a day of them (7,500). From Gloas on, about
 9,600 more per Beacon header, one per slot: 10 million and 163 million.
 
+## Registrations and publications
+
+`L1Settlement.acceptRange` takes no Manifest. That every Batch is registered
+and its blobs are covered once by recorded publications is checked here, in
+the settlement's storage as of the checkpoint L1 block:
+
+1. The checkpoint's execution header is the first of the history witness,
+   authenticated in step 6. Its `stateRoot` is the L1 state root.
+2. The settlement's account is proven under that root (`keccak256(address)`),
+   which gives its storage root. The address is committed as `settlement`;
+   the contract supplies its own.
+3. Per Batch, the Manifest must hash to the BatchID of the DA proof, and
+   `batchBlobCount[BatchID]` must hold its number of blob hashes:
+   slot `keccak256(BatchID ‖ 10)`.
+4. The blob hashes are split by the publication lengths, which must be
+   nonzero, adjacent and end at the last blob. For each slice,
+   `publications[PublicationID]` must be set: slot
+   `keccak256(PublicationID ‖ 11)`, with `PublicationID =
+   keccak256(abi.encode(keccak256("METIS_PUBLICATION_V1"), instance, BatchID, offset, hashes))`.
+
+`publishDA` never clears either mapping, so what holds in the checkpoint
+block's state holds when the proof is submitted. The slots 10 and 11 are
+those of `L1Settlement` (`BATCH_BLOB_COUNT_SLOT`, `PUBLICATIONS_SLOT`). If an
+upgrade moves the mappings, this program needs the new slots, which changes
+its key.
+
+The checkpoint must not be older than the last publication: before Gloas its
+block's own state is proven, from Gloas on the state of the block below it.
+
+Cost in the Ziren executor: about 12,000 cycles per trie node, 70,000 to
+75,000 for a storage proof of 6 nodes. A Batch of 133 blobs published 6 at a
+time adds about 1.8 million cycles, and a settlement of 16 such Batches costs
+under 40 million in all. Tested on synthetic tries and on `eth_getProof`
+responses of anvil; not on proofs of geth or reth.
+
 ## Output
 
 `abi.encode` of Metis `SettlementProofValues` (`SettlementRange.sol`; `SettlementPublicValues` here):
@@ -120,6 +157,7 @@ checkpoint and 90 million for a day of them (7,500). From Gloas on, about
 | Field | Value |
 | --- | --- |
 | `network`, `instance`, `profile` | Shared by all sub-proofs |
+| `settlement` | Address whose storage registers and publishes the Batches, after `instance` |
 | `batch`, `replay` | Fold over the Batches of their BatchIDs and replay commitments: `d_1 = x_1`, `d_j = keccak256(abi.encode(keccak256(tag), d_{j-1}, x_j))`; for one Batch, its own values |
 | `historyCheckpointID` | ID of the checkpoint the facts were authenticated under |
 | `rollupConfigHash` | Shared by the range proofs |
@@ -128,7 +166,8 @@ checkpoint and 90 million for a day of them (7,500). From Gloas on, about
 
 The fold tags are `METIS_BATCHES_V1` and `METIS_REPLAYS_V1`, as in Metis
 [`feat/multi-batch-settlement`](https://github.com/felicityin/metis/tree/feat/multi-batch-settlement).
-The contract recomputes the same folds from the Manifests.
+The contract takes `batch` and `replay` from the prover's claim and builds
+the same bytes.
 
 The range proofs come from the [range guest](../range/), whose public values
 are `RangePublicValues`: network, instance, profile, BatchID, rollup config
@@ -140,7 +179,10 @@ digest, first Gloas slot, parent and post anchors. This is Metis
 
 `write(&AggregationInput)`: both program key digests, the DA public values in
 Batch order, the range public values in height order, one facts list per range
-proof, and the history witness (`HistoryWitness`). Then one `write_proof` per sub-proof, in the order
+proof, the history witness (`HistoryWitness`), the settlement's address and
+the publication witness (`PublicationWitness`): the account and its proof,
+and per Batch the Manifest and the storage proofs of its blob count and
+publications. Then one `write_proof` per sub-proof, in the order
 the guest verifies them: every DA proof, then every range proof.
 
 ## Build and run
@@ -151,7 +193,9 @@ cargo run --release -p metis-host --bin execute-aggregation -- \
     guest/aggregation/target/mipsel-zkm-zkvm-elf/release/metis-aggregation-program 2 4
 ```
 
-`execute-aggregation <elf> <batches> <ranges per Batch>` builds a consistent
+`execute-aggregation <elf> <batches> <ranges per Batch> [L1 blocks] [first
+Gloas slot] [blobs per Batch] [blobs per transaction] [other slots] [other
+accounts]` builds a consistent
 synthetic settlement of 30-height Batches and checks the committed bytes
 against `metis_aggregation::aggregate`. Sub-proofs are not verified: deferred
 proof verification is off. Native tests: `cargo test -p metis-aggregation`.

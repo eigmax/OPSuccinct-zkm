@@ -27,8 +27,9 @@ routes Groth16 and PLONK proofs to the released Ziren v2.1.0 verifiers.
 The submodule `contracts/lib/zkm-contracts` here serves only `ZirenShrinkZKMVerifier`,
 the adapter that lets the gateway route shrink proofs to the Solidity backend.
 Clone with `--recurse-submodules`, or run `git submodule update --init --recursive`.
-Settlement itself (DA coverage, history checkpoints, the proof's public values
-and program keys, the Accepted cursor) is Metis `L1Settlement`; OPSuccinct
+Settlement itself (DA publication, history checkpoints, the proof's public values
+and program keys, the Accepted cursor) is Metis `L1Settlement`; that the
+publications cover each Batch is part of the proof; OPSuccinct
 supplies the guests and the prover that make the proof, and the shrink verifier.
 The Metis guests remain proposals. Cargo defines the
 Ziren revision; all generated proofs, verifier builds and measurements stay

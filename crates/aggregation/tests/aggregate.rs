@@ -1,14 +1,16 @@
 //! Aggregation checks on a two-Batch settlement whose first Batch is split
 //! into two range proofs, and vectors shared with Metis and Solidity.
-use alloy_primitives::{B256, U256, b256, keccak256};
+use alloy_primitives::{Address, B256, U256, address, b256, keccak256};
 use alloy_sol_types::SolValue;
 use metis_aggregation::{
     AggregationInput, BATCHES_TAG, Fact, HistoryWitness, OutboxCheckpoint, REPLAYS_TAG,
     RangePublicValues, SettlementPublicValues, StateAnchor, aggregate, authenticate_history,
-    chain_digest, check_anchors, history::checkpoint_id, history_facts_digest, replay_init,
-    vkey_commitment, witness::SyntheticL1,
+    chain_digest, check_anchors,
+    history::checkpoint_id,
+    history_facts_digest, replay_init, vkey_commitment,
+    witness::{SyntheticL1, SyntheticSettlement},
 };
-use metis_da::DaPublicValues;
+use metis_da::{DaPublicValues, Manifest};
 use std::sync::OnceLock;
 
 /// Slot of the checkpoint the scenario's facts are authenticated under.
@@ -16,7 +18,45 @@ const CHECKPOINT: u64 = 8;
 
 fn l1() -> &'static SyntheticL1 {
     static L1: OnceLock<SyntheticL1> = OnceLock::new();
-    L1.get_or_init(|| SyntheticL1::new(12))
+    L1.get_or_init(|| SyntheticL1::with_state(12, u64::MAX, &[], state().witness(&[]).0))
+}
+
+const SETTLEMENT: Address = address!("00000000000000000000000000000000005e771e");
+/// The Batches the settlement registered, each with the blobs of its
+/// publications.
+const PUBLISHED: [(u64, u64, &[u32]); 3] = [(10, 19, &[2, 1]), (20, 25, &[1]), (26, 30, &[3, 2])];
+
+fn manifest(start: u64, end: u64) -> Manifest {
+    let blobs = PUBLISHED
+        .iter()
+        .find(|(s, e, _)| (*s, *e) == (start, end))
+        .map_or(1, |(_, _, lengths)| lengths.iter().sum::<u32>() as u64);
+    Manifest {
+        networkInstanceId: h("network", 0),
+        settlementProfileId: h("profile", 0),
+        sourceProtocolProfileId: h("source", 0),
+        daCodecVersion: 1,
+        startHeight: start,
+        endHeight: end,
+        parentBlockId: h("block", start - 1),
+        lastBlockId: h("block", end),
+        replayCommitment: h("replay", start),
+        encodedLength: blobs,
+        blobVersionedHashes: (0..blobs).map(|i| h("blob", start * 1000 + i)).collect(),
+    }
+}
+
+/// The L1 state: the settlement among 500 other accounts, its registrations
+/// and publications among 500 other slots.
+fn state() -> &'static SyntheticSettlement {
+    static STATE: OnceLock<SyntheticSettlement> = OnceLock::new();
+    STATE.get_or_init(|| {
+        let batches = PUBLISHED
+            .iter()
+            .map(|(start, end, lengths)| (manifest(*start, *end).abi_encode(), lengths.to_vec()))
+            .collect();
+        SyntheticSettlement::new(SETTLEMENT, h("instance", 0), batches, 500, 500)
+    })
 }
 
 const DA_VKEY: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
@@ -51,7 +91,7 @@ fn da(start: u64, end: u64) -> DaPublicValues {
         sourceProtocolProfile: h("source", 0),
         daCodecVersion: 1,
         blockIdDomain: h("domain", 0),
-        batch: h("batch", start),
+        batch: manifest(start, end).id(),
         startHeight: start,
         endHeight: end,
         parentBlockId: h("block", start - 1),
@@ -140,7 +180,21 @@ impl Scenario {
             ranges: self.ranges.iter().map(RangePublicValues::encode).collect(),
             facts: self.facts.clone(),
             history: l1().witness(CHECKPOINT, &slots(&self.facts)),
+            settlement: SETTLEMENT.into(),
+            publications: state().witness(&self.published()).1,
         }
+    }
+
+    /// Indices in [`PUBLISHED`] of the scenario's Batches that are in it.
+    fn published(&self) -> Vec<usize> {
+        self.das
+            .iter()
+            .filter_map(|d| {
+                PUBLISHED
+                    .iter()
+                    .position(|(start, end, _)| manifest(*start, *end).id() == d.batch)
+            })
+            .collect()
     }
 
     fn run(&self) -> anyhow::Result<SettlementPublicValues> {
@@ -188,6 +242,7 @@ fn aggregates_two_batches() {
         SettlementPublicValues {
             network: b1.network,
             instance: b1.instance,
+            settlement: SETTLEMENT,
             profile: b1.profile,
             batch: chain_digest(BATCHES_TAG, &[b1.batch, b2.batch]).unwrap(),
             replay: chain_digest(REPLAYS_TAG, &[b1.replay, b2.replay]).unwrap(),
@@ -434,6 +489,207 @@ fn history_is_authenticated() {
 
 /// From Gloas on a Beacon block proves the parent of its bid's block, and a
 /// fact's Beacon side is not authenticated.
+/// Every Batch must be registered and its blobs covered once by recorded
+/// publications, in the settlement's storage under the checkpoint L1 block's
+/// state root.
+#[test]
+fn publications_are_authenticated() {
+    let s = scenario();
+    let run = |change: &dyn Fn(&mut AggregationInput)| {
+        let mut input = s.input();
+        change(&mut input);
+        aggregate(&input, |_, _| {}).map(|out| out.settlement)
+    };
+    // Each case is rejected by the check it is about.
+    let rejects = |what: &str, why: &str, change: &dyn Fn(&mut AggregationInput)| {
+        let error = format!("{:#}", run(change).expect_err(what));
+        assert!(error.contains(why), "{what}: {error}");
+    };
+    assert_eq!(run(&|_| {}).unwrap(), SETTLEMENT);
+    // The first Batch was published by a transaction of 2 blobs and one of 1.
+    assert_eq!(s.input().publications.batches[0].publications.len(), 2);
+
+    // The account: another address, another account, a proof under another
+    // state root.
+    rejects("another settlement", "settlement account proof", &|i| {
+        i.settlement[19] ^= 1
+    });
+    rejects("another storage root", "settlement account proof", &|i| {
+        let at = i.publications.account.len() - 40;
+        i.publications.account[at] ^= 1;
+    });
+    rejects(
+        "an account proof node changed",
+        "settlement account proof",
+        &|i| i.publications.account_proof[0][5] ^= 1,
+    );
+    rejects("no account proof", "settlement account proof", &|i| {
+        i.publications.account_proof.clear()
+    });
+    // The state root is the one of the checkpoint L1 block's header.
+    let (root, witness) = state().witness(&[0, 1]);
+    let ids = [s.das[0].batch, s.das[1].batch];
+    let under = |root| {
+        metis_aggregation::authenticate_publications(
+            &witness,
+            root,
+            SETTLEMENT,
+            h("instance", 0),
+            &ids,
+        )
+    };
+    let header = &s.input().history.headers[0];
+    assert_eq!(
+        metis_aggregation::publication::state_root(header).unwrap(),
+        root
+    );
+    under(root).unwrap();
+    let error = format!("{:#}", under(h("state", 0)).unwrap_err());
+    assert!(error.contains("settlement account proof"), "{error}");
+
+    // The Batches: one witness each, in order, with the Batch's own manifest.
+    rejects(
+        "a Batch without witness",
+        "one publication witness per Batch",
+        &|i| {
+            i.publications.batches.pop();
+        },
+    );
+    rejects(
+        "a witness without Batch",
+        "one publication witness per Batch",
+        &|i| {
+            let extra = i.publications.batches[0].clone();
+            i.publications.batches.push(extra);
+        },
+    );
+    rejects(
+        "witnesses in another order",
+        "manifest is not the Batch's",
+        &|i| i.publications.batches.swap(0, 1),
+    );
+    rejects(
+        "the manifest of another Batch",
+        "manifest is not the Batch's",
+        &|i| {
+            i.publications.batches[1].manifest = manifest(26, 30).abi_encode();
+        },
+    );
+    rejects("not a manifest", "Batch manifest", &|i| {
+        i.publications.batches[0].manifest.pop();
+    });
+
+    // The registration: the slot of this Batch, holding its blob count.
+    rejects(
+        "the registration proof of another Batch",
+        "not registered",
+        &|i| {
+            i.publications.batches[0].registration = i.publications.batches[1].registration.clone();
+        },
+    );
+    rejects("no registration proof", "not registered", &|i| {
+        i.publications.batches[0].registration.clear()
+    });
+    rejects(
+        "a Batch the settlement never registered",
+        "not registered",
+        &|i| {
+            // 31..=35 is consecutive to nothing, so replace the second Batch by
+            // one of the same heights and another replay commitment.
+            let mut other = manifest(20, 25);
+            other.replayCommitment = h("replay", 99);
+            let d = &mut s.das.clone()[1];
+            d.batch = other.id();
+            d.replay = other.replayCommitment;
+            i.da[1] = d.encode();
+            let mut range = s.ranges[2].clone();
+            range.batch = d.batch;
+            range.accumulatorAfter = d.replay;
+            i.ranges[2] = range.encode();
+            i.publications.batches[1].manifest = other.abi_encode();
+        },
+    );
+    rejects(
+        "a manifest with one blob more",
+        "manifest is not the Batch's",
+        &|i| {
+            // Its ID is not the Batch's.
+            let mut longer = manifest(10, 19);
+            longer.blobVersionedHashes.push(h("blob", 0));
+            i.publications.batches[0].manifest = longer.abi_encode();
+        },
+    );
+
+    // The cover: adjacent recorded publications, every blob once.
+    rejects("blobs left uncovered", "do not cover", &|i| {
+        i.publications.batches[0].publications.pop();
+    });
+    rejects("no publication", "do not cover", &|i| {
+        i.publications.batches[0].publications.clear()
+    });
+    rejects("a publication twice", "outside the Batch", &|i| {
+        let again = i.publications.batches[0].publications[0].clone();
+        i.publications.batches[0].publications.insert(0, again);
+    });
+    rejects("publications in another order", "not recorded", &|i| {
+        i.publications.batches[0].publications.swap(0, 1)
+    });
+    rejects("an empty publication", "outside the Batch", &|i| {
+        i.publications.batches[0].publications[1].count = 0
+    });
+    rejects(
+        "a publication past the last blob",
+        "outside the Batch",
+        &|i| i.publications.batches[0].publications[1].count = 2,
+    );
+    rejects(
+        "blobs split as no transaction carried them",
+        "not recorded",
+        &|i| {
+            let all = &mut i.publications.batches[0].publications;
+            (all[0].count, all[1].count) = (1, 2);
+        },
+    );
+    rejects(
+        "one publication for the blobs of two",
+        "not recorded",
+        &|i| {
+            let all = &mut i.publications.batches[0].publications;
+            all.pop();
+            all[0].count = 3;
+        },
+    );
+    rejects("a publication proof node changed", "not recorded", &|i| {
+        let node = i.publications.batches[0].publications[0]
+            .proof
+            .last_mut()
+            .unwrap();
+        *node.last_mut().unwrap() ^= 1;
+    });
+    rejects(
+        "the publication of another settlement instance",
+        "not recorded",
+        &|i| {
+            // The same blobs published under another instance are another slot.
+            let other = SyntheticSettlement::new(
+                SETTLEMENT,
+                h("instance", 1),
+                vec![(manifest(10, 19).abi_encode(), vec![2, 1])],
+                500,
+                500,
+            );
+            i.publications.batches[0].publications =
+                other.witness(&[0]).1.batches[0].publications.clone();
+        },
+    );
+
+    // Without the check the same inputs aggregate: nothing else rejects them.
+    let mut input = s.input();
+    input.publications = Default::default();
+    assert!(aggregate(&input, |_, _| {}).is_err());
+    assert!(metis_aggregation::aggregate_proofs(&input, |_, _| {}).is_ok());
+}
+
 #[test]
 fn gloas_history() {
     const GLOAS: u64 = 6;
@@ -769,6 +1025,7 @@ fn settlement_public_values_abi() {
     let v = SettlementPublicValues {
         network: word(1),
         instance: word(2),
+        settlement: Address::left_padding_from(&[6]),
         profile: word(3),
         batch: word(4),
         replay: word(5),
@@ -779,10 +1036,10 @@ fn settlement_public_values_abi() {
         parent: anchor(100, 17, 7),
         post: anchor(130, 33, 9),
     };
-    assert_eq!(v.encode().len(), 928);
+    assert_eq!(v.encode().len(), 960);
     assert_eq!(
         keccak256(v.encode()),
-        b256!("b92bf63886c17f04912e5ff4a6c396c653d474786c88952c6b178efb67ae5aa1")
+        b256!("bfa36d4c545c14c866eb73cd55531b61906c1b2a77813111cb0f45f9427f36b0")
     );
 }
 
@@ -904,4 +1161,70 @@ fn word_decoders_are_strict_abi() {
     assert!(decode_range(&flag).is_err());
     flag[17 * 32 + 31] = 0;
     assert!(!decode_range(&flag).unwrap().parent.outbox.present);
+}
+
+/// Proofs of a node (`eth_getProof` of anvil) for a contract holding
+/// `batchBlobCount` and `publications` at the slots of `L1Settlement`,
+/// written with `batchId` and `publicationId` of Metis `BatchManifest.sol`:
+/// three Batches of 3, 1 and 133 blobs in 2, 1 and 23 publications.
+#[test]
+fn node_proofs_authenticate() {
+    use alloy_primitives::hex;
+    use metis_aggregation::{
+        PublicationWitness, authenticate_publications,
+        publication::{BatchPublications, Publication, state_root},
+        witness::account_rlp,
+    };
+    let v: serde_json::Value =
+        serde_json::from_str(include_str!("data/publications.json")).unwrap();
+    let bytes = |v: &serde_json::Value| hex::decode(v.as_str().unwrap()).unwrap();
+    let word = |v: &serde_json::Value| B256::from_slice(&bytes(v));
+    let nodes = |v: &serde_json::Value| -> Vec<Vec<u8>> {
+        v.as_array().unwrap().iter().map(bytes).collect()
+    };
+    let number = |v: &serde_json::Value| -> U256 { v.as_str().unwrap().parse().unwrap() };
+
+    // The state root is the header's, and the header the block's.
+    let header = bytes(&v["header"]);
+    assert_eq!(keccak256(&header), word(&v["blockHash"]));
+    let root = state_root(&header).unwrap();
+    assert_eq!(root, word(&v["stateRoot"]));
+
+    let account = &v["account"];
+    let batches = v["batches"].as_array().unwrap();
+    let witness = PublicationWitness {
+        account: account_rlp(
+            number(&account["nonce"]).to(),
+            number(&account["balance"]),
+            word(&account["storageHash"]),
+            word(&account["codeHash"]),
+        ),
+        account_proof: nodes(&v["accountProof"]),
+        batches: batches
+            .iter()
+            .map(|b| BatchPublications {
+                manifest: bytes(&b["manifest"]),
+                registration: nodes(&b["registrationProof"]),
+                publications: b["lengths"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .zip(b["publicationProofs"].as_array().unwrap())
+                    .map(|(count, proof)| Publication {
+                        count: count.as_u64().unwrap() as u32,
+                        proof: nodes(proof),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    };
+    let ids: Vec<B256> = batches.iter().map(|b| word(&b["id"])).collect();
+    let settlement: Address = v["address"].as_str().unwrap().parse().unwrap();
+    let instance = word(&v["instance"]);
+    authenticate_publications(&witness, root, settlement, instance, &ids).unwrap();
+    assert_eq!(witness.batches[2].publications.len(), 23);
+
+    // Under another instance the publications are other slots.
+    let error = authenticate_publications(&witness, root, settlement, B256::ZERO, &ids);
+    assert!(format!("{:#}", error.unwrap_err()).contains("not recorded"));
 }

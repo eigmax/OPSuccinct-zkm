@@ -249,6 +249,11 @@ impl SyntheticL1 {
 
     /// The same, where the Gloas slots `withheld` reveal no payload.
     pub fn with_withheld(slots: u64, gloas: u64, withheld: &[u64]) -> Self {
+        Self::with_state(slots, gloas, withheld, B256::ZERO)
+    }
+
+    /// The same, where every execution block has the state root `state`.
+    pub fn with_state(slots: u64, gloas: u64, withheld: &[u64], state: B256) -> Self {
         assert!(gloas > 0, "a Gloas block needs an executed parent");
         assert!(withheld.iter().all(|slot| *slot >= gloas));
         let mut l1 = Self {
@@ -278,7 +283,8 @@ impl SyntheticL1 {
                         .encode(&mut payload),
                     14 => [0u8; 8].as_slice().encode(&mut payload),
                     19 => parent_beacon.as_slice().encode(&mut payload),
-                    1 | 3 | 4 | 5 | 13 | 16 | 20 => [0u8; 32].as_slice().encode(&mut payload),
+                    3 => state.as_slice().encode(&mut payload),
+                    1 | 4 | 5 | 13 | 16 | 20 => [0u8; 32].as_slice().encode(&mut payload),
                     _ => [0u8; 0].as_slice().encode(&mut payload),
                 }
             }
@@ -373,5 +379,184 @@ impl SyntheticL1 {
             .rev()
             .map(|slot| self.beacons[slot as usize].clone())
             .collect()
+    }
+}
+
+/// RLP of an account, as the state trie holds it.
+pub fn account_rlp(nonce: u64, balance: U256, storage_root: B256, code_hash: B256) -> Vec<u8> {
+    let mut payload = Vec::new();
+    nonce.encode(&mut payload);
+    balance.encode(&mut payload);
+    storage_root.as_slice().encode(&mut payload);
+    code_hash.as_slice().encode(&mut payload);
+    let mut account = Vec::new();
+    alloy_rlp::Header {
+        list: true,
+        payload_length: payload.len(),
+    }
+    .encode(&mut account);
+    account.extend_from_slice(&payload);
+    account
+}
+
+/// Root of the trie of `leaves` (hashed key, RLP value), and the proof of each
+/// key of `targets`: the nodes on its path, root first.
+fn trie(mut leaves: Vec<(B256, Vec<u8>)>, targets: &[B256]) -> (B256, Vec<Vec<Vec<u8>>>) {
+    use alloy_trie::{HashBuilder, Nibbles, proof::ProofRetainer};
+    leaves.sort();
+    let paths: Vec<Nibbles> = targets.iter().map(Nibbles::unpack).collect();
+    let mut builder = HashBuilder::default().with_proof_retainer(ProofRetainer::new(paths.clone()));
+    for (key, value) in &leaves {
+        builder.add_leaf(Nibbles::unpack(key), value);
+    }
+    let root = builder.root();
+    let nodes = builder.take_proof_nodes();
+    let proofs = paths
+        .iter()
+        .map(|path| {
+            nodes
+                .matching_nodes_sorted(path)
+                .into_iter()
+                .map(|(_, node)| node.to_vec())
+                .collect()
+        })
+        .collect();
+    (root, proofs)
+}
+
+/// A synthetic L1 state holding an `L1Settlement` that registered and
+/// published Batches, among other accounts and storage slots that only give
+/// the tries their depth.
+pub struct SyntheticSettlement {
+    pub address: alloy_primitives::Address,
+    pub instance: B256,
+    /// Per Batch: `abi.encode(BatchManifest)` and the blobs of each of its
+    /// publications.
+    batches: Vec<(Vec<u8>, Vec<u32>)>,
+    slots: Vec<(B256, Vec<u8>)>,
+    other_accounts: usize,
+}
+
+impl SyntheticSettlement {
+    /// `batches` as published by transactions of the given blob counts, in a
+    /// storage of `other_slots` more slots and a state of `other_accounts`
+    /// more accounts.
+    pub fn new(
+        address: alloy_primitives::Address,
+        instance: B256,
+        batches: Vec<(Vec<u8>, Vec<u32>)>,
+        other_slots: usize,
+        other_accounts: usize,
+    ) -> Self {
+        use crate::publication::{
+            BATCH_BLOB_COUNT_SLOT, PUBLICATIONS_SLOT, mapping_slot, publication_id,
+        };
+        use alloy_sol_types::SolType;
+        let mut slots: Vec<(B256, Vec<u8>)> = (0..other_slots)
+            .map(|i| {
+                let slot = keccak256(("slot", i as u64).abi_encode());
+                (slot, alloy_rlp::encode(U256::from(i + 1)))
+            })
+            .collect();
+        for (manifest, lengths) in &batches {
+            let manifest =
+                <metis_da::Manifest as SolType>::abi_decode(manifest).expect("a manifest");
+            let (id, hashes) = (manifest.id(), &manifest.blobVersionedHashes);
+            slots.push((
+                mapping_slot(id, BATCH_BLOB_COUNT_SLOT),
+                alloy_rlp::encode(U256::from(hashes.len())),
+            ));
+            let mut offset = 0usize;
+            for length in lengths {
+                let end = offset + *length as usize;
+                let publication = publication_id(instance, id, offset as u32, &hashes[offset..end]);
+                slots.push((
+                    mapping_slot(publication, PUBLICATIONS_SLOT),
+                    alloy_rlp::encode(U256::from(1)),
+                ));
+                offset = end;
+            }
+        }
+        Self {
+            address,
+            instance,
+            batches,
+            slots,
+            other_accounts,
+        }
+    }
+
+    /// The state root, and the witness of the Batches at `indices`, in that
+    /// order.
+    pub fn witness(&self, indices: &[usize]) -> (B256, crate::PublicationWitness) {
+        use crate::publication::{
+            BATCH_BLOB_COUNT_SLOT, BatchPublications, PUBLICATIONS_SLOT, Publication, mapping_slot,
+            publication_id,
+        };
+        use alloy_sol_types::SolType;
+        // The slots to prove, in the order the witness holds their proofs.
+        let mut targets = Vec::new();
+        for index in indices {
+            let (manifest, lengths) = &self.batches[*index];
+            let manifest =
+                <metis_da::Manifest as SolType>::abi_decode(manifest).expect("a manifest");
+            let (id, hashes) = (manifest.id(), &manifest.blobVersionedHashes);
+            targets.push(keccak256(mapping_slot(id, BATCH_BLOB_COUNT_SLOT)));
+            let mut offset = 0usize;
+            for length in lengths {
+                let end = offset + *length as usize;
+                let publication =
+                    publication_id(self.instance, id, offset as u32, &hashes[offset..end]);
+                targets.push(keccak256(mapping_slot(publication, PUBLICATIONS_SLOT)));
+                offset = end;
+            }
+        }
+        let leaves = self
+            .slots
+            .iter()
+            .map(|(slot, value)| (keccak256(slot), value.clone()))
+            .collect();
+        let (storage_root, proofs) = trie(leaves, &targets);
+        let mut proofs = proofs.into_iter();
+
+        let account = account_rlp(1, U256::ZERO, storage_root, keccak256(b"code"));
+        let key = keccak256(self.address);
+        let mut accounts: Vec<(B256, Vec<u8>)> = (0..self.other_accounts)
+            .map(|i| {
+                let other = keccak256(("account", i as u64).abi_encode());
+                (
+                    other,
+                    account_rlp(i as u64, U256::from(i), other, keccak256(b"")),
+                )
+            })
+            .collect();
+        accounts.push((key, account.clone()));
+        let (state_root, mut account_proof) = trie(accounts, &[key]);
+
+        let batches = indices
+            .iter()
+            .map(|index| {
+                let (manifest, lengths) = &self.batches[*index];
+                BatchPublications {
+                    manifest: manifest.clone(),
+                    registration: proofs.next().expect("one proof per slot"),
+                    publications: lengths
+                        .iter()
+                        .map(|count| Publication {
+                            count: *count,
+                            proof: proofs.next().expect("one proof per slot"),
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        (
+            state_root,
+            crate::PublicationWitness {
+                account,
+                account_proof: account_proof.remove(0),
+                batches,
+            },
+        )
     }
 }

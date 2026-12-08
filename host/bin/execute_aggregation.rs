@@ -5,6 +5,11 @@
 //! and reports the cycle count. An optional first Gloas slot of that L1
 //! (at least 1) puts the facts from it on under Gloas.
 //!
+//! Every Batch has `blobs` blobs (default 6), published `per_tx` at a time
+//! (default 6), in a settlement storage of `slots` other slots (default 1000)
+//! in a state of `accounts` other accounts (default 1000); these four follow
+//! the first Gloas slot on the command line (`18446744073709551615` for none).
+//!
 //! Sub-proofs are not verified (deferred proof verification is off), so this
 //! measures the aggregation checks only, not recursive verification.
 //!
@@ -17,9 +22,10 @@ use alloy_primitives::{B256, keccak256};
 use alloy_sol_types::{SolType, SolValue};
 use metis_aggregation::{
     AggregationInput, OutboxCheckpoint, RangePublicValues, SettlementPublicValues, StateAnchor,
-    aggregate, history_facts_digest, replay_init, witness::SyntheticL1,
+    aggregate, history_facts_digest, replay_init,
+    witness::{SyntheticL1, SyntheticSettlement},
 };
-use metis_da::DaPublicValues;
+use metis_da::{DaPublicValues, Manifest};
 use zkm_core_executor::{Executor, Program, ZKMContext};
 use zkm_pcs::ZKMCoreOpts;
 
@@ -47,14 +53,58 @@ fn anchor(height: u64) -> StateAnchor {
 /// `batches` Batches of 30 heights, each split into `ranges` range proofs.
 /// The history checkpoint is the last of `l1_blocks` L1 blocks, and `gloas`
 /// the first Gloas slot.
-fn input(batches: u64, ranges: u64, l1_blocks: u64, gloas: u64) -> AggregationInput {
-    const SIZE: u64 = 30;
+/// The settlement's state: every Batch of `blobs` blobs published `per_tx`
+/// at a time, among `slots` other storage slots and `accounts` other accounts.
+struct State {
+    blobs: u64,
+    per_tx: u64,
+    slots: usize,
+    accounts: usize,
+}
+
+const SIZE: u64 = 30;
+
+fn manifest(b: u64, blobs: u64) -> Manifest {
+    let (start, end) = (1 + b * SIZE, (b + 1) * SIZE);
+    Manifest {
+        networkInstanceId: h("network", 0),
+        settlementProfileId: h("profile", 0),
+        sourceProtocolProfileId: h("source", 0),
+        daCodecVersion: 1,
+        startHeight: start,
+        endHeight: end,
+        parentBlockId: h("block", start - 1),
+        lastBlockId: h("block", end),
+        replayCommitment: h("replay", start),
+        encodedLength: blobs,
+        blobVersionedHashes: (0..blobs).map(|i| h("blob", start * 1000 + i)).collect(),
+    }
+}
+
+fn input(batches: u64, ranges: u64, l1_blocks: u64, gloas: u64, state: &State) -> AggregationInput {
+    let settlement = alloy_primitives::Address::repeat_byte(0x5e);
+    let lengths: Vec<u32> = (0..state.blobs)
+        .step_by(state.per_tx as usize)
+        .map(|at| state.per_tx.min(state.blobs - at) as u32)
+        .collect();
+    let published = SyntheticSettlement::new(
+        settlement,
+        h("instance", 0),
+        (0..batches)
+            .map(|b| (manifest(b, state.blobs).abi_encode(), lengths.clone()))
+            .collect(),
+        state.slots,
+        state.accounts,
+    );
+    let (state_root, publications) = published.witness(&(0..batches as usize).collect::<Vec<_>>());
     let mut input = AggregationInput {
         da_vkey: [1; 8],
         range_vkey: [2; 8],
+        settlement: settlement.into(),
+        publications,
         ..Default::default()
     };
-    let l1 = SyntheticL1::with_gloas(l1_blocks, gloas);
+    let l1 = SyntheticL1::with_state(l1_blocks, gloas, &[], state_root);
     // Every range starts from the source of slot 0 and switches to its own,
     // the sources spread over the L1 blocks below the checkpoint.
     let step = (l1_blocks - 2) / (batches * ranges);
@@ -68,7 +118,7 @@ fn input(batches: u64, ranges: u64, l1_blocks: u64, gloas: u64) -> AggregationIn
             sourceProtocolProfile: h("source", 0),
             daCodecVersion: 1,
             blockIdDomain: h("domain", 0),
-            batch: h("batch", start),
+            batch: manifest(b, state.blobs).id(),
             startHeight: start,
             endHeight: end,
             parentBlockId: h("block", start - 1),
@@ -131,9 +181,27 @@ fn main() -> anyhow::Result<()> {
         l1_blocks >= batches * ranges + 2,
         "an L1 block per range proof, and two more"
     );
+    let state = State {
+        blobs: args.next().map_or(Ok(6), |a| a.parse())?,
+        per_tx: args.next().map_or(Ok(6), |a| a.parse())?,
+        slots: args.next().map_or(Ok(1000), |a| a.parse())?,
+        accounts: args.next().map_or(Ok(1000), |a| a.parse())?,
+    };
+    anyhow::ensure!(
+        state.blobs > 0 && state.per_tx > 0,
+        "blobs and blobs per transaction"
+    );
     let elf = std::fs::read(&elf_path)?;
 
-    let input = input(batches, ranges, l1_blocks, gloas);
+    let input = input(batches, ranges, l1_blocks, gloas, &state);
+    let nodes = |proof: &Vec<Vec<u8>>| proof.len();
+    let p = &input.publications;
+    println!(
+        "publications: account proof of {} nodes; per Batch {} storage proofs of {} nodes",
+        nodes(&p.account_proof),
+        1 + p.batches[0].publications.len(),
+        nodes(&p.batches[0].registration),
+    );
     let expected = aggregate(&input, |_, _| {})?;
 
     let context = ZKMContext::builder()

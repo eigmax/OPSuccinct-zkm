@@ -44,6 +44,11 @@ async fn block(l1: &DynProvider, method: &'static str, id: String) -> Result<Val
     Ok(block)
 }
 
+/// Number of the L1 block with hash `hash`.
+pub async fn block_number(l1: &DynProvider, hash: B256) -> Result<u64> {
+    number(&block(l1, "eth_getBlockByHash", hash.to_string()).await?)
+}
+
 fn number(block: &Value) -> Result<u64> {
     let digits = block["number"]
         .as_str()

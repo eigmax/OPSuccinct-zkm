@@ -368,7 +368,7 @@ pub fn header_links(raw: &[u8]) -> Result<(B256, B256)> {
 
 /// Split the first RLP item off `bytes`: its payload and what follows. The
 /// item must be a list if `list`, else a string.
-fn rlp_item(bytes: &[u8], list: bool) -> Result<(&[u8], &[u8])> {
+pub(crate) fn rlp_item(bytes: &[u8], list: bool) -> Result<(&[u8], &[u8])> {
     let (&tag, rest) = bytes.split_first().context("empty RLP")?;
     let (short, long) = if list { (0xc0, 0xf7) } else { (0x80, 0xb7) };
     if !list && tag < 0x80 {

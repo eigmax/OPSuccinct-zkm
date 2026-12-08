@@ -4263,6 +4263,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-rlp",
  "alloy-sol-types",
+ "alloy-trie",
  "anyhow",
  "metis-aggregation",
  "metis-da",

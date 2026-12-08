@@ -6,7 +6,7 @@ use alloy_primitives::B256;
 use alloy_sol_types::SolValue;
 use anyhow::Result;
 use metis_aggregation::{
-    AggregationInput, Fact, HistoryWitness, aggregate, authenticate_history,
+    AggregationInput, Fact, HistoryWitness, aggregate_proofs, authenticate_history,
     history::checkpoint_id, replay_init, witness,
 };
 use metis_da::DaPublicValues;
@@ -296,7 +296,8 @@ fn split_batch_aggregates() -> Result<()> {
         lastBlockId: whole.post.consensusBlockID,
         replay: whole.accumulatorAfter,
     };
-    let settlement = aggregate(
+    // The vector's L1 state is not at hand, so without the publications.
+    let settlement = aggregate_proofs(
         &AggregationInput {
             da_vkey: [1; 8],
             range_vkey: [2; 8],
@@ -304,6 +305,7 @@ fn split_batch_aggregates() -> Result<()> {
             ranges: vec![r1.abi_encode(), r2.abi_encode()],
             facts: vec![first.facts.clone(), second.facts.clone()],
             history: history(&self::whole().facts)?,
+            ..Default::default()
         },
         |_, _| {},
     )?;

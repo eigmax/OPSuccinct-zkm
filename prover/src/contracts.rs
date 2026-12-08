@@ -42,10 +42,11 @@ sol! {
 
     /// `SettlementRange.sol`: what a prover claims in `acceptRange`, the
     /// settlement public values `L1Settlement` cannot derive from its own
-    /// state. The contract fills in its network, instance and profile, its
-    /// current anchor as the parent and the commitment to the Batches.
+    /// state. The contract fills in its network, instance, address and
+    /// profile and its current anchor as the parent.
     #[derive(Debug, PartialEq, Eq)]
     struct SettlementClaim {
+        bytes32 batch;
         bytes32 replay;
         bytes32 historyCheckpointID;
         StateAnchor post;
@@ -63,7 +64,7 @@ sol! {
         function settlementProfile() external view returns (bytes32);
         function historyRegistry() external view returns (address);
         function rangeVerifier() external view returns (address);
-        function proofPublicValues(bytes32 configName, bytes32 batch, SettlementClaim calldata claim) external view returns (bytes memory);
+        function proofPublicValues(bytes32 configName, SettlementClaim calldata claim) external view returns (bytes memory);
         function proofConfigs(bytes32 configName) external view returns (
             bytes32 aggregationVkey,
             bytes32 rangeVkeyCommitment,
@@ -73,13 +74,7 @@ sol! {
         function outboxDomain() external view returns (bytes32);
         function successorOutboxDomain() external view returns (bytes32);
         function outboxActivationE() external view returns (uint64);
-        function acceptRange(
-            bytes32 configName,
-            BatchManifest[] calldata manifests,
-            uint32[][] calldata publicationLengths,
-            SettlementClaim calldata claim,
-            bytes calldata proof
-        ) external;
+        function acceptRange(bytes32 configName, SettlementClaim calldata claim, bytes calldata proof) external;
     }
 
     #[sol(rpc)]
@@ -143,6 +138,7 @@ impl From<metis_aggregation::StateAnchor> for StateAnchor {
 /// from its own state and the named proof configuration.
 pub fn settlement_claim(guest: &metis_aggregation::SettlementPublicValues) -> SettlementClaim {
     SettlementClaim {
+        batch: guest.batch,
         replay: guest.replay,
         historyCheckpointID: guest.historyCheckpointID,
         post: guest.post.clone().into(),
