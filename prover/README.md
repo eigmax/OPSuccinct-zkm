@@ -161,6 +161,9 @@ spool-prove --backend cuda --watch /shared/spool
 - A request is a directory holding `program.elf`, `stdin.bin`, `kind`
   (`compressed`, `groth16` or `plonk`) and, written last, `ready`. The
   answer is `proof.bin` or `error.txt`.
+- `spool-prove` proves each request in a child process, and answers with
+  an error for a child that died, so a crash of the SDK's prover fails the
+  request instead of leaving the service waiting.
 - `spool-prove` needs what the SDK backend needs: for `cuda` a reachable GPU
   server (`CUDA_RUN_DOCKER=0` and `CUDA_ENDPOINT` when it cannot start the
   container itself), and for Groth16 or PLONK the circuit artifacts of the

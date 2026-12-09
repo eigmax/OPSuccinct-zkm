@@ -363,8 +363,8 @@ pub fn spooled_requests(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(out)
 }
 
-/// Answer one spooled request with `client`. A failure to prove is written to
-/// the request as `error.txt` and returned.
+/// Answer one spooled request with `client`. A failure to prove that returns
+/// is written to the request as `error.txt` and returned.
 pub fn prove_spooled(client: &ProverClient, request: &Path, mock: bool) -> Result<()> {
     let prove = || -> Result<Vec<u8>> {
         let kind = ProofKind::parse(&std::fs::read_to_string(request.join("kind"))?)?;
@@ -381,14 +381,30 @@ pub fn prove_spooled(client: &ProverClient, request: &Path, mock: bool) -> Resul
         };
         Ok(bincode::serialize(&proof)?)
     };
-    let (name, bytes, result) = match prove() {
-        Ok(proof) => (PROOF, proof, Ok(())),
-        Err(e) => (ERROR, format!("{e:#}").into_bytes(), Err(e)),
-    };
+    match prove() {
+        Ok(proof) => answer(request, PROOF, &proof),
+        Err(e) => {
+            answer(request, ERROR, format!("{e:#}").as_bytes())?;
+            Err(e)
+        }
+    }
+}
+
+/// Answer a spooled request with an error, unless it is answered already.
+/// For a prover that died without answering: the SDK panics on some
+/// failures, and its Groth16 and PLONK provers abort the process.
+pub fn fail_spooled(request: &Path, error: &str) -> Result<()> {
+    if request.join(PROOF).exists() || request.join(ERROR).exists() {
+        return Ok(());
+    }
+    answer(request, ERROR, error.as_bytes())
+}
+
+fn answer(request: &Path, name: &str, bytes: &[u8]) -> Result<()> {
     let tmp = request.join(format!("{name}.tmp"));
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(tmp, request.join(name))?;
-    result
+    Ok(())
 }
 
 /// The proof bytes `acceptRange` passes to its verifier.
