@@ -135,9 +135,58 @@ checkpoint that covers their publications was registered.
   child that died. The Groth16 prover aborts the process on the error above,
   which left the service waiting.
 
+## State proofs resumed inside a Batch
+
+A third devnet held one Batch of heights 1..=5. With `STATE_PROOF_HEIGHTS=2`
+the service proved its state in three ranges, the second and third resuming
+inside the Batch from `metis_getReplayParent`, and aggregated them with the
+DA proof:
+
+| Proof | Kind | Time |
+| --- | --- | --- |
+| DA, heights 1..=5 | compressed | 67 s, the first proof after the GPU server started |
+| State, 1..=2 | compressed | 9 s |
+| State, 3..=4, resumed after 2 | compressed | 30 s |
+| State, 5, resumed after 4 | compressed | 13 s |
+| Aggregation of 1 Batch in 3 ranges | Groth16 | 133 s |
+
+`acceptRange` succeeded with 1,288,205 gas and 804 bytes of calldata, and
+`latestAcceptedHeight` moved to 5. Height 5 is the one with a rejected
+candidate.
+
+## A full Batch: not proven
+
+A second devnet held one Batch filled to capacity: heights 1..=39, 133
+blobs, published in full. The service split it into one DA proof (17 MB of
+input) and four state proofs (heights 1..=10, 11..=20, 21..=30, 31..=39),
+the last three resuming inside the Batch. The limit is 16 MiB of encoded
+Batch, which is 133 blobs of 126,976 bytes.
+
+No proof of it was made. The GPU server ran out of device memory on the
+32 GB card, in the DA proof and in the state proof of heights 1..=10:
+
+```
+CUDA Error out of memory
+... live_mib=30503; in flight: [core shard 71 (precompile code=BLS12381_FP_ADD events=463392 ...)]
+```
+
+Smaller shards did not help. The DA proof failed at the same kind of shard
+with about 29 GB live each time:
+
+| `SHARD_SIZE` | `ELEMENT_THRESHOLD` | `SHARD_BATCH_SIZE` | Events in the failing shard |
+| --- | --- | --- | --- |
+| 2^24 (default) | default | 4 | 463,392 |
+| 2^22 | 200,000,000 | 4 | 191,168 |
+| 2^21 | 50,000,000 | 1 | 34,080 |
+
+The memory in use does not follow the size of the shard being proven, so
+this looks like a limit of the GPU prover on a program with this many
+BLS12-381 field operations, not of the settings. Not tried: another version
+of the GPU server, a card with more memory, the CPU prover.
+
 ## Not covered
 
-- A full Batch, or one with more than one blob.
+- A proof of a full Batch (see above).
 - A PLONK aggregation proof.
 - A multisig or timelock as upgrade owner with the real verifier.
 - reth as the L1 execution node.
