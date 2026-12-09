@@ -101,8 +101,8 @@ In the Ziren executor:
 
 | Batch | Blobs | Cycles | Blob checks | KZG batch check | Decode and replay |
 | --- | --- | --- | --- | --- | --- |
-| Metis `spec/testvectors/da/segment` | 1 | 23.2M | 4.6M | 17.9M | 0.67M |
-| Metis `settlement-capacity` | 133 | 4.91B | 468M | 307M | 4.14B |
+| Metis `spec/testvectors/da/segment` | 1 | 22.7M | 4.6M | 17.9M | 0.2M |
+| Metis `settlement-capacity` | 133 | 1.22B | 468M | 307M | 444M |
 
 Blob checks are the challenge, the 4096-point evaluation, `keccak256(blob)`,
 the versioned hash and point decompression, about 3.5M cycles per blob. The KZG
@@ -122,7 +122,13 @@ What makes the difference:
 - `alloy_primitives::keccak256` runs on the keccak sponge precompile
   (`native-keccak` feature, `native_keccak256` in `src/main.rs`).
 
-Not yet accelerated: the record accumulator (Metis `ReplayAccumulator`) hashes
-each record with the streaming `Keccak256`, which stays in software. It costs
-about 29M cycles per 128 KiB, and it is most of the 4.14B for decoding the
-maximum Batch.
+- The replay commitment is reimplemented in
+  [`crates/da`](../../crates/da/src/replay.rs): each record is hashed with one
+  `keccak256` call, on the precompile. Metis `ReplayAccumulator` uses the
+  streaming `Keccak256`, which stays in software at about 29M cycles per
+  128 KiB; with it the maximum Batch cost 4.91B cycles, 4.14B of them for
+  decoding and replay. `tests/equivalence.rs` checks the digests equal Metis's.
+
+Of the 444M for decoding and replay of the maximum Batch, 376M is the check
+that each record is canonical SSZ (it is encoded again and compared), 32M the
+record hashes, 18M SSZ decoding and 17M segment decoding.

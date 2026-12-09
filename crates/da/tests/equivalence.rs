@@ -1,13 +1,15 @@
-//! The reimplemented blob binding and `verify` equal Metis `metis-da-blob`.
+//! The reimplemented blob binding, replay commitment and `verify` equal Metis
+//! `metis-da-blob`.
 use alloy_primitives::B256;
 use alloy_sol_types::SolValue;
 use ark_ff::{FftField, Field};
 use metis_da::{
     BLOB_CAPACITY, DaInput, Manifest, bind,
     fr::{Domain, Fr},
+    replay::Replay,
     verify,
 };
-use metis_da_blob::{BLOB_BYTES, Position};
+use metis_da_blob::{BLOB_BYTES, Position, decode_segment, manifest::ReplayAccumulator};
 use metis_protocol::{BlockIDDomain, Hash};
 
 fn hash(v: &serde_json::Value, name: &str) -> [u8; 32] {
@@ -186,4 +188,95 @@ fn verify_equals_metis_bind_replay() {
     })
     .unwrap();
     assert_eq!(ours.batch, manifest.id());
+}
+
+/// The records of the segment vector, as `verify` reads them from its blob.
+fn vector_records(manifest: &Manifest, v: &serde_json::Value) -> Vec<Vec<u8>> {
+    let blob: &[u8; BLOB_BYTES] = include_bytes!("data/blob.bin");
+    let position = Position {
+        network: manifest.networkInstanceId.0,
+        settlement: hash(v, "Settlement"),
+        batch: hash(v, "Batch"),
+        index: 0,
+    };
+    let used = usize::try_from(manifest.encodedLength).unwrap();
+    let stream = bind(&position, blob, manifest.blobVersionedHashes[0].0, used, &Domain::new())
+        .unwrap()
+        .payload;
+    let raw = decode_segment(&stream, 4 << 20).unwrap();
+    let mut records = Vec::new();
+    let mut rest = raw.as_slice();
+    while !rest.is_empty() {
+        let len = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        records.push(rest[4..4 + len].to_vec());
+        rest = &rest[4 + len..];
+    }
+    records
+}
+
+/// `Replay` reaches the digests of Metis's accumulator and accepts and rejects
+/// the same records and Manifests.
+#[test]
+fn replay_equals_metis_accumulator() {
+    let v: serde_json::Value = serde_json::from_str(include_str!("data/manifest.json")).unwrap();
+    let manifest: Manifest = serde_json::from_value(v["Manifest"].clone()).unwrap();
+    let domain = || BlockIDDomain(Hash(hash(&v, "BlockDomain")));
+    let records = vector_records(&manifest, &v);
+    assert!(!records.is_empty());
+
+    let run = |manifest: &Manifest, records: &[Vec<u8>]| {
+        let ours = Replay::new(manifest, domain()).and_then(|mut replay| {
+            let mut digests = Vec::new();
+            for record in records {
+                replay.push(record)?;
+                digests.push(replay.digest());
+            }
+            Ok((digests, replay.finish()?))
+        });
+        let metis = ReplayAccumulator::new(manifest, domain()).and_then(|mut replay| {
+            let mut digests = Vec::new();
+            for record in records {
+                digests.push(replay.push(record)?);
+            }
+            Ok((digests, replay.finish()?))
+        });
+        match (ours, metis) {
+            (Ok(ours), Ok(metis)) => {
+                assert_eq!(ours, metis);
+                true
+            }
+            (Err(_), Err(_)) => false,
+            (ours, metis) => panic!("ours {:?}, Metis {:?}", ours.is_ok(), metis.is_ok()),
+        }
+    };
+    assert!(run(&manifest, &records));
+
+    // A changed record byte, in the header and in the body.
+    for at in [0, records[0].len() / 2, records[0].len() - 1] {
+        let mut changed = records.clone();
+        changed[0][at] ^= 1;
+        assert!(!run(&manifest, &changed), "record byte {at}");
+    }
+    // A missing, a repeated and a truncated record.
+    assert!(!run(&manifest, &[]));
+    assert!(!run(&manifest, &[records[0].clone(), records[0].clone()]));
+    assert!(!run(&manifest, &[records[0][..records[0].len() - 1].to_vec()]));
+    // A Manifest that names another history.
+    let with = |change: &dyn Fn(&mut Manifest)| {
+        let mut m = manifest.clone();
+        change(&mut m);
+        m
+    };
+    for changed in [
+        with(&|m| m.replayCommitment = B256::repeat_byte(1)),
+        with(&|m| m.parentBlockId = B256::repeat_byte(1)),
+        with(&|m| m.lastBlockId = B256::repeat_byte(1)),
+        with(&|m| m.networkInstanceId = B256::repeat_byte(1)),
+        with(&|m| m.sourceProtocolProfileId = B256::repeat_byte(1)),
+        with(&|m| m.startHeight += 1),
+        with(&|m| m.endHeight += 1),
+        with(&|m| m.startHeight = 0),
+    ] {
+        assert!(!run(&changed, &records));
+    }
 }

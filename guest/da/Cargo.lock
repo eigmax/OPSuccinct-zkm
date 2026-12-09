@@ -1970,11 +1970,13 @@ dependencies = [
  "ark-bls12-381",
  "ark-ff 0.6.0",
  "bls12_381",
+ "ethereum_ssz",
  "kzg-rs",
  "metis-da-blob",
  "metis-protocol",
  "serde",
  "sha2",
+ "tree_hash",
 ]
 
 [[package]]

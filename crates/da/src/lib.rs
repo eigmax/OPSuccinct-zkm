@@ -3,8 +3,8 @@
 //! ReplayRecords the Manifest commits to.
 //!
 //! The checks are Metis's (`metis-da-blob`, `BatchManifest::bind_replay`); the
-//! blob evaluation is reimplemented here for the zkVM precompiles and tested
-//! for equality with Metis's:
+//! blob evaluation and the replay commitment are reimplemented here for the
+//! zkVM precompiles and tested for equality with Metis's:
 //!
 //! - the Manifest has the claimed BatchID and the development codec version;
 //! - there are exactly `ceil(encodedLength / 126976)` blobs, one per listed
@@ -37,13 +37,14 @@ use ark_ff::PrimeField;
 use kzg_rs::{Bytes32, Bytes48, KzgProof, get_kzg_settings, kzg_proof};
 use metis_da_blob::{
     BLOB_BYTES, Position, decode_segment,
-    manifest::{BatchManifest, ReplayAccumulator},
+    manifest::BatchManifest,
 };
 use metis_protocol::{BlockIDDomain, Hash};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod fr;
+pub mod replay;
 
 pub use metis_da_blob::{CAPACITY as BLOB_CAPACITY, manifest::BatchManifest as Manifest};
 
@@ -139,7 +140,7 @@ pub fn verify(input: &DaInput) -> Result<DaPublicValues> {
         manifest.daCodecVersion == DEVELOPMENT_CODEC_VERSION,
         "unexpected batch or codec"
     );
-    let mut replay = ReplayAccumulator::new(&manifest, BlockIDDomain(Hash(input.block_id_domain)))?;
+    let mut replay = replay::Replay::new(&manifest, BlockIDDomain(Hash(input.block_id_domain)))?;
     let length = usize::try_from(manifest.encodedLength)?;
     ensure!(
         (1..=MAX_BATCH_BYTES).contains(&length)

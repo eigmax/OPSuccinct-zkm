@@ -4285,6 +4285,7 @@ dependencies = [
  "ark-ff 0.6.0",
  "bls12_381 0.8.0",
  "c-kzg",
+ "ethereum_ssz",
  "kzg-rs",
  "metis-da",
  "metis-da-blob",
@@ -4292,6 +4293,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tree_hash",
 ]
 
 [[package]]

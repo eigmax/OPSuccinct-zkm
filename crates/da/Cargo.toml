@@ -20,6 +20,9 @@ kzg-rs = { git = "https://github.com/ziren-patches/kzg-rs", branch = "patch-0.2.
 # The curve types kzg-rs uses; same source, so one crate.
 bls12_381 = { git = "https://github.com/ziren-patches/bls12_381", branch = "patch-0.8.0", default-features = false, features = ["groups", "pairings", "alloc"] }
 sha2 = { version = "0.10", default-features = false }
+# Record decoding and header roots for the replay commitment, as in `metis-da-blob`.
+ethereum_ssz = "0.10"
+tree_hash = "0.12"
 # Commitments and proofs for the guest input (feature `prove`, host only).
 c-kzg = { version = "2", optional = true }
 
