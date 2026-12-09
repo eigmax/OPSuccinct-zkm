@@ -23,6 +23,9 @@ The calldata is the same for one Batch and for three: selector 4, proof
 configuration name 32, claim 416, offset and length of the proof 64, Groth16
 proof 260, padded to 288.
 
+The gas is that of the devnet's fork, which is past Osaka; see
+[Gas under Osaka](#gas-under-osaka).
+
 Proving times on one RTX 5090, as measured by the proving process:
 
 | Proof | Kind | Time |
@@ -154,7 +157,7 @@ DA proof:
 `latestAcceptedHeight` moved to 5. Height 5 is the one with a rejected
 candidate.
 
-## A full Batch: only its DA proof
+## A full Batch
 
 A second devnet held one Batch filled to capacity: heights 1..=39, 133
 blobs, published in full. The service split it into one DA proof (17 MB of
@@ -199,12 +202,78 @@ service on a devnet:
 Both proofs verify under the program's key. The highest memory in use the
 GPU server logged was about 16 GB.
 
-The state proofs of a full Batch were not tried again, and no full Batch was
-settled.
+The whole run was then repeated on a new devnet with the three programs
+rebuilt, and the full Batch was settled:
+
+| Proof | Kind | Time |
+| --- | --- | --- |
+| DA, heights 1..=39, 133 blobs | compressed | 54 s, the first proof after the GPU server started |
+| State, 1..=10 | compressed | 30 s |
+| State, 11..=20, resumed after 10 | compressed | 28 s |
+| State, 21..=30, resumed after 20 | compressed | 72 s |
+| State, 31..=39, resumed after 30 | compressed | 62 s |
+| Aggregation of 1 Batch in 4 ranges | Groth16 | 122 s |
+
+`acceptRange` succeeded with 1,288,193 gas and 804 bytes of calldata, and
+`latestAcceptedHeight` moved to 39. No proof ran out of device memory; the
+highest memory in use the GPU server logged was about 20 GB. The first
+attempt of the first run failed at the state proof of heights 1..=10 as
+well; which change removed that failure was not looked into.
+
+The first try of this run stopped before any proof: publishing the 133 blobs
+timed out after 16 of the 23 publication transactions (`context deadline
+exceeded`). A second try on a fresh devnet published them all. The
+aggregation then waited for a later checkpoint, because the GPU job had
+queued for a card and the first checkpoint's state was pruned by then.
+
+## Gas under Osaka
+
+The devnet's execution chain is past Osaka: its blocks carry a block access
+list (`blockAccessListHash`). The gas figures of this record are that fork's
+and are not what the same transactions cost under Osaka's schedule.
+
+The full Batch's settlement was sent again on a local Osaka node (Anvil,
+with the 16,777,216-gas transaction cap) holding the settlement's state of
+the block before it: the same claim and Groth16 proof, with a
+`ZKMVerifierGateway` as `rangeVerifier` routing to the same
+`ZKMVerifierGroth16`. It used **507,750 gas**, against 1,288,193 on the
+devnet. The contract built the same 960 bytes of public values as the proof
+commits.
+
+## Settling with the shrink verifier
+
+The same settlement was tried with the native shrink verifier in place of
+Groth16, on the local Osaka node of the section above:
+
+- The aggregation's input was proven again as a compressed proof on the GPU,
+  shrunk on a CPU (22 minutes) and exported as a packet of 256,030 bytes.
+- The native verifier was built for the aggregation program, which it pins,
+  and deployed (147,627,146 gas). Called directly, it verifies the packet in
+  16,006,765 gas.
+- `ZirenShrinkZKMVerifier` was deployed over it with the aggregation key, and
+  added to the `ZKMVerifierGateway` as a second route, next to Groth16.
+- `acceptRange` was sent with the selector and the packet as the proof.
+
+| Proof passed to `acceptRange` | Calldata | Gas used | Smallest gas limit that succeeds |
+| --- | --- | --- | --- |
+| Groth16 | 804 B | 507,750 | |
+| Shrink, zero-run transport | 222,500 B | 16,654,174 | about 17,383,000 |
+| Shrink, raw packet | 256,580 B | 16,984,929 | about 17,699,000 |
+
+**Under the 16,777,216-gas transaction cap both shrink settlements fail**:
+the node accepts the transaction and it reverts with about 15.9 million gas
+used. Without the cap both succeed and move `latestAcceptedHeight` to 39. The
+zero-run one uses less gas than the cap, but needs a limit above it: every
+call on the way to the verifier (`L1Settlement`, gateway, adapter, terminal)
+keeps a 64th of the gas back, and each copies the packet.
+
+So the shrink verifier fits the cap only when called directly. Behind the
+gateway and the adapter, as `L1Settlement` reaches it, it is about 0.6
+million gas over.
 
 ## Not covered
 
-- The state proofs and the settlement of a full Batch (see above).
+- Several Batches of several ranges each in one settlement.
 - A PLONK aggregation proof.
 - A multisig or timelock as upgrade owner with the real verifier.
 - reth as the L1 execution node.
