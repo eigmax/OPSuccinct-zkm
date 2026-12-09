@@ -3,8 +3,9 @@
 //! ReplayRecords the Manifest commits to.
 //!
 //! The checks are Metis's (`metis-da-blob`, `BatchManifest::bind_replay`); the
-//! blob evaluation and the replay commitment are reimplemented here for the
-//! zkVM precompiles and tested for equality with Metis's:
+//! blob evaluation, the replay commitment and the KZG batch check are
+//! reimplemented here for the zkVM precompiles and tested for equality with
+//! Metis's and `kzg-rs`'s:
 //!
 //! - the Manifest has the claimed BatchID and the development codec version;
 //! - there are exactly `ceil(encodedLength / 126976)` blobs, one per listed
@@ -17,8 +18,9 @@
 //! - per blob, the KZG commitment is the one its versioned hash commits to
 //!   (`0x01 ‖ sha256(commitment)[1..]`), and the KZG proof shows that the
 //!   committed polynomial is `y` at `z`. All openings of the Batch are checked
-//!   with one batched pairing check (`kzg-rs`). Since `z` is derived from the
-//!   blob itself, this binds the decoded blob to the versioned hash;
+//!   with one batched pairing check (`kzg-rs`'s, computed in [`kzg`]). Since
+//!   `z` is derived from the blob itself, this binds the decoded blob to the
+//!   versioned hash;
 //! - the BatchStream splits into Segments that decode exactly (NONE or Zstd),
 //!   within the Segment and Batch size limits;
 //! - the records are canonical SSZ, at consecutive heights from `startHeight`
@@ -30,20 +32,17 @@
 //! checks that those hashes are exactly the blobs registered by `publishDA`;
 //! it does not open blobs itself. The aggregation guest checks that the DA
 //! public values equal its own.
-use alloy_primitives::{B256, Keccak256, keccak256};
+use alloy_primitives::{B256, keccak256};
 use alloy_sol_types::{SolType, SolValue, sol};
 use anyhow::{Result, anyhow, ensure};
-use ark_ff::PrimeField;
-use kzg_rs::{Bytes32, Bytes48, KzgProof, get_kzg_settings, kzg_proof};
-use metis_da_blob::{
-    BLOB_BYTES, Position, decode_segment,
-    manifest::BatchManifest,
-};
+use kzg_rs::{Bytes32, kzg_proof};
+use metis_da_blob::{BLOB_BYTES, Position, decode_segment, manifest::BatchManifest};
 use metis_protocol::{BlockIDDomain, Hash};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub mod fr;
+pub mod kzg;
 pub mod replay;
 
 pub use metis_da_blob::{CAPACITY as BLOB_CAPACITY, manifest::BatchManifest as Manifest};
@@ -178,22 +177,14 @@ pub fn verify(input: &DaInput) -> Result<DaPublicValues> {
             index: index.try_into()?,
         };
         let used = (length - stream.len()).min(BLOB_CAPACITY);
-        let bound = bind(&position, blob, hash.0, used, &domain)?;
+        let (point, claim) = bind_into(&position, blob, hash.0, used, &domain, &mut stream)?;
         commitments.push(g1(commitment)?);
         proofs.push(g1(proof)?);
-        points.push(scalar(bound.point)?);
-        claims.push(scalar(bound.claim)?);
-        stream.extend(bound.payload);
+        points.push(scalar(point)?);
+        claims.push(scalar(claim)?);
     }
     ensure!(
-        KzgProof::verify_kzg_proof_batch(
-            &commitments,
-            &points,
-            &claims,
-            &proofs,
-            &get_kzg_settings()
-        )
-        .map_err(|e| anyhow!("invalid KZG input: {e:?}"))?,
+        kzg::verify_batch(&commitments, &points, &claims, &proofs)?,
         "KZG proofs do not open the blobs' commitments"
     );
 
@@ -250,11 +241,12 @@ pub fn versioned_hash(commitment: &[u8]) -> B256 {
 }
 
 /// A compressed G1 point, on the curve and in the prime-order subgroup.
-fn g1(bytes: &[u8]) -> Result<bls12_381::G1Affine> {
-    kzg_proof::safe_g1_affine_from_bytes(
-        &Bytes48::from_slice(bytes).map_err(|e| anyhow!("invalid G1 bytes: {e:?}"))?,
-    )
-    .map_err(|e| anyhow!("invalid G1 point: {e:?}"))
+fn g1(bytes: &[u8]) -> Result<kzg::G1> {
+    bytes
+        .try_into()
+        .ok()
+        .and_then(kzg::G1::from_compressed)
+        .ok_or_else(|| anyhow!("invalid G1 point"))
 }
 
 /// A canonical big-endian scalar.
@@ -316,6 +308,89 @@ pub fn kzg_witness(
     Ok(out)
 }
 
+/// Host side: the Batch of `input` with every record's `original_input`
+/// replaced by pseudo-random bytes of the same length, and the Manifest's
+/// replay commitment and versioned hashes and the KZG commitments and proofs
+/// recomputed. For measuring: records of test archives are mostly zero bytes,
+/// and [`fr::Domain::evaluate`] skips zero field elements. Needs NONE segments.
+#[cfg(feature = "prove")]
+pub fn dense_batch(input: &DaInput) -> Result<DaInput> {
+    use metis_protocol::normal::{OriginalBytes, ReplayRecord};
+    use ssz::{Decode, Encode};
+
+    let mut manifest = <BatchManifest as SolType>::abi_decode(&input.manifest)
+        .map_err(|e| anyhow!("invalid manifest encoding: {e}"))?;
+    let length = usize::try_from(manifest.encodedLength)?;
+    let mut stream: Vec<u8> = input
+        .blobs
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .flat_map(|element| &element[1..])
+        .copied()
+        .collect();
+    ensure!(length <= stream.len(), "blobs shorter than the stream");
+    stream.truncate(length);
+
+    let mut replay = replay::Replay::new(&manifest, BlockIDDomain(Hash(input.block_id_domain)))?;
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut at = 0;
+    while at < stream.len() {
+        let header = &stream[at..at + SEGMENT_HEADER_BYTES];
+        ensure!(header[..2] == [0, 0], "segment is not NONE-coded");
+        let end = at
+            + SEGMENT_HEADER_BYTES
+            + usize::try_from(u64::from_le_bytes(header[14..22].try_into()?))?;
+        at += SEGMENT_HEADER_BYTES;
+        while at < end {
+            let len = u32::from_le_bytes(stream[at..at + 4].try_into()?) as usize;
+            let bytes = &mut stream[at + 4..at + 4 + len];
+            let mut record = ReplayRecord::from_ssz_bytes(bytes)
+                .map_err(|e| anyhow!("invalid record SSZ: {e:?}"))?;
+            let mut random = vec![0u8; record.original_input.len()];
+            for byte in &mut random {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *byte = (state >> 56) as u8;
+            }
+            record.original_input =
+                OriginalBytes::new(random).map_err(|e| anyhow!("record input: {e:?}"))?;
+            bytes.copy_from_slice(&record.as_ssz_bytes());
+            replay.push(bytes)?;
+            at += 4 + len;
+        }
+    }
+    manifest.replayCommitment = replay.digest();
+
+    let settings = c_kzg::ethereum_kzg_settings(0);
+    let mut blobs = vec![0u8; input.blobs.len()];
+    for (element, chunk) in blobs
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip(stream.chunks(31))
+    {
+        element[1..1 + chunk.len()].copy_from_slice(chunk);
+    }
+    for (hash, blob) in manifest
+        .blobVersionedHashes
+        .iter_mut()
+        .zip(blobs.as_chunks::<BLOB_BYTES>().0)
+    {
+        let commitment = settings.blob_to_kzg_commitment(&c_kzg::Blob::from_bytes(blob)?)?;
+        *hash = versioned_hash(commitment.as_slice());
+    }
+    let manifest = manifest.abi_encode();
+    Ok(DaInput {
+        kzg: kzg_witness(&manifest, input.settlement_instance, &blobs)?,
+        manifest,
+        settlement_instance: input.settlement_instance,
+        block_id_domain: input.block_id_domain,
+        blobs,
+    })
+}
+
 /// One blob's KZG challenge, evaluation and payload.
 pub struct BoundBlob {
     pub point: [u8; 32],
@@ -334,40 +409,71 @@ pub fn bind(
     used: usize,
     domain: &fr::Domain,
 ) -> Result<BoundBlob> {
+    let mut payload = Vec::new();
+    let (point, claim) = bind_into(position, blob, versioned_hash, used, domain, &mut payload)?;
+    Ok(BoundBlob {
+        point,
+        claim,
+        payload,
+    })
+}
+
+/// [`bind`], appending the payload to `payload` and returning `z` and the
+/// evaluation.
+fn bind_into(
+    position: &Position,
+    blob: &[u8; BLOB_BYTES],
+    versioned_hash: [u8; 32],
+    used: usize,
+    domain: &fr::Domain,
+    payload: &mut Vec<u8>,
+) -> Result<([u8; 32], [u8; 32])> {
     ensure!(
         (1..=BLOB_CAPACITY).contains(&used),
         "invalid blob payload length"
     );
-    let mut transcript = Keccak256::new();
-    transcript.update(keccak256(b"METIS_KZG_BINDING_V1"));
-    transcript.update(position.network);
-    transcript.update(position.settlement);
-    transcript.update(position.batch);
-    transcript.update(position.index.to_be_bytes());
-    transcript.update(versioned_hash);
-    transcript.update(keccak256(blob));
+    // The transcript, then a counter byte: one `keccak256` call per half of
+    // the wide challenge, which the zkVM runs on the precompile.
+    let mut transcript = [0; 197];
+    transcript[..32].copy_from_slice(keccak256(b"METIS_KZG_BINDING_V1").as_slice());
+    transcript[32..64].copy_from_slice(&position.network);
+    transcript[64..96].copy_from_slice(&position.settlement);
+    transcript[96..128].copy_from_slice(&position.batch);
+    transcript[128..132].copy_from_slice(&position.index.to_be_bytes());
+    transcript[132..164].copy_from_slice(&versioned_hash);
+    transcript[164..196].copy_from_slice(keccak256(blob).as_slice());
     let mut wide = [0; 64];
     for (counter, half) in wide.as_chunks_mut::<32>().0.iter_mut().enumerate() {
-        let mut tagged = transcript.clone();
-        tagged.update([counter as u8]);
-        tagged.finalize_into_array(half);
+        transcript[196] = counter as u8;
+        *half = keccak256(transcript).0;
     }
-    let point = fr::Fr::from_ark(ark_bls12_381::Fr::from_be_bytes_mod_order(&wide));
+    let point = fr::Fr::from_be_bytes_wide(&wide);
 
-    let mut values = Vec::with_capacity(fr::DOMAIN_SIZE);
-    let mut payload = Vec::with_capacity(used);
-    for element in blob.as_chunks::<32>().0 {
-        let n = (used - payload.len()).min(31);
-        ensure!(
-            element[0] == 0 && element[1 + n..].iter().all(|&b| b == 0),
-            "invalid blob element or padding"
-        );
-        values.push(fr::Fr::from_element(element));
+    // Elements that are all payload, then at most one that is partly payload,
+    // then padding.
+    let elements = blob.as_chunks::<32>().0;
+    let (full, rest) = elements.split_at(used / 31);
+    payload.reserve(used);
+    for element in full {
+        ensure!(element[0] == 0, "invalid blob element or padding");
+        payload.extend_from_slice(&element[1..]);
+    }
+    let left = used % 31;
+    for (i, element) in rest.iter().enumerate() {
+        let n = if i == 0 { left } else { 0 };
+        // Zero from byte 1 + n on, and byte 0; compared a word at a time.
+        let mut padding = *element;
+        padding[1..1 + n].fill(0);
+        let any = padding
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .fold(0, |any, word| any | u32::from_ne_bytes(*word));
+        ensure!(any == 0, "invalid blob element or padding");
         payload.extend_from_slice(&element[1..1 + n]);
     }
-    Ok(BoundBlob {
-        point: point.to_be_bytes(),
-        claim: domain.evaluate(&values, point).to_be_bytes(),
-        payload,
-    })
+    Ok((
+        point.to_be_bytes(),
+        domain.evaluate_elements(elements, point).to_be_bytes(),
+    ))
 }

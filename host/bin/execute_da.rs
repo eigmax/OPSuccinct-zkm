@@ -5,12 +5,13 @@
 //! KZG proofs from `c-kzg`. With Metis's
 //! `spec/testvectors/settlement-capacity/history.tar.gz` it runs that
 //! archive's Batch (133 blobs, the 16 MiB maximum) with the commitments and
-//! proofs Metis's Go publisher computed.
+//! proofs Metis's Go publisher computed, or with `dense` that Batch carrying
+//! pseudo-random bytes (`metis_da::dense_batch`).
 //!
 //! ```sh
 //! guest/build.sh da
 //! cargo run --release -p metis-host --bin execute-da -- \
-//!     guest/da/target/mipsel-zkm-zkvm-elf/release/metis-da-program [archive]
+//!     guest/da/target/mipsel-zkm-zkvm-elf/release/metis-da-program [archive [dense]]
 //! ```
 use alloy_primitives::{B256, Bytes};
 use alloy_sol_types::SolValue;
@@ -26,6 +27,12 @@ fn main() -> anyhow::Result<()> {
     let input = match std::env::args().nth(2) {
         Some(archive) => capacity_batch(std::path::Path::new(&archive))?,
         None => segment_vector()?,
+    };
+    // `dense` as a third argument: the same Batch carrying pseudo-random bytes.
+    let input = match std::env::args().nth(3).as_deref() {
+        Some("dense") => metis_da::dense_batch(&input)?,
+        Some(other) => anyhow::bail!("unknown option {other}"),
+        None => input,
     };
     let expected = verify(&input)?;
 

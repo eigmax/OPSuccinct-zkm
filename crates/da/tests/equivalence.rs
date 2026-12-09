@@ -2,7 +2,7 @@
 //! `metis-da-blob`.
 use alloy_primitives::B256;
 use alloy_sol_types::SolValue;
-use ark_ff::{FftField, Field};
+use ark_ff::{FftField, Field, PrimeField, Zero};
 use metis_da::{
     BLOB_CAPACITY, DaInput, Manifest, bind,
     fr::{Domain, Fr},
@@ -135,6 +135,45 @@ fn evaluation_at_a_root() {
     assert_eq!(domain.evaluate(&values, point), values[3]);
 }
 
+/// Both evaluations equal the barycentric formula in ark-ff, at zero and
+/// other points off the domain, for dense, sparse and zero values.
+#[test]
+fn evaluation_matches_ark() {
+    use ark_bls12_381::Fr as Ark;
+    let domain = Domain::new();
+    for (seed, used) in [(1, BLOB_CAPACITY), (2, 40), (0, 0)] {
+        let blob = blob(seed, used);
+        let elements = blob.as_chunks::<32>().0;
+        let values: Vec<Fr> = elements.iter().map(Fr::from_element).collect();
+        for z in [
+            Ark::zero(),
+            Ark::from(3u64),
+            -Ark::from(2u64),
+            Ark::from(u64::MAX).square(),
+        ] {
+            let sum: Ark = values
+                .iter()
+                .zip(&domain.roots)
+                .map(|(v, root)| v.to_ark() * root.to_ark() / (z - root.to_ark()))
+                .sum();
+            let expected = sum * (z.pow([4096]) - Ark::from(1u64)) / Ark::from(4096u64);
+            let point = Fr::from_ark(z);
+            assert_eq!(domain.evaluate(&values, point).to_ark(), expected);
+            assert_eq!(domain.evaluate_elements(elements, point).to_ark(), expected);
+        }
+    }
+    // The wide reduction of the challenge.
+    let wide: [u8; 64] = core::array::from_fn(|i| 255 - 3 * i as u8);
+    assert_eq!(
+        Fr::from_be_bytes_wide(&wide).to_ark(),
+        ark_bls12_381::Fr::from_be_bytes_mod_order(&wide)
+    );
+    assert_eq!(
+        Fr::from_be_bytes_wide(&[0xff; 64]).to_ark(),
+        ark_bls12_381::Fr::from_be_bytes_mod_order(&[0xff; 64])
+    );
+}
+
 #[test]
 fn field_arithmetic_matches_ark() {
     let mut x = ark_bls12_381::Fr::from(3u64);
@@ -200,9 +239,15 @@ fn vector_records(manifest: &Manifest, v: &serde_json::Value) -> Vec<Vec<u8>> {
         index: 0,
     };
     let used = usize::try_from(manifest.encodedLength).unwrap();
-    let stream = bind(&position, blob, manifest.blobVersionedHashes[0].0, used, &Domain::new())
-        .unwrap()
-        .payload;
+    let stream = bind(
+        &position,
+        blob,
+        manifest.blobVersionedHashes[0].0,
+        used,
+        &Domain::new(),
+    )
+    .unwrap()
+    .payload;
     let raw = decode_segment(&stream, 4 << 20).unwrap();
     let mut records = Vec::new();
     let mut rest = raw.as_slice();
@@ -260,7 +305,10 @@ fn replay_equals_metis_accumulator() {
     // A missing, a repeated and a truncated record.
     assert!(!run(&manifest, &[]));
     assert!(!run(&manifest, &[records[0].clone(), records[0].clone()]));
-    assert!(!run(&manifest, &[records[0][..records[0].len() - 1].to_vec()]));
+    assert!(!run(
+        &manifest,
+        &[records[0][..records[0].len() - 1].to_vec()]
+    ));
     // A Manifest that names another history.
     let with = |change: &dyn Fn(&mut Manifest)| {
         let mut m = manifest.clone();
@@ -279,4 +327,102 @@ fn replay_equals_metis_accumulator() {
     ] {
         assert!(!run(&changed, &records));
     }
+}
+
+/// `is_canonical` is `as_ssz_bytes() == bytes` on every input that decodes:
+/// the vector's record, the same record with a long input, with other bids
+/// and with no input, and each with a changed byte at every position of its
+/// fixed part and around every variable-length field, a changed length, and
+/// offsets moved. Changed inputs that decode are canonical encodings of
+/// another record, so the negative case is checked against the unchanged
+/// record.
+#[test]
+fn canonical_check_equals_reencoding() {
+    use metis_da::replay::is_canonical;
+    use metis_protocol::normal::{OriginalBytes, ReplayRecord, SignedBid};
+    use ssz::{Decode, Encode};
+
+    let v: serde_json::Value = serde_json::from_str(include_str!("data/manifest.json")).unwrap();
+    let manifest: Manifest = serde_json::from_value(v["Manifest"].clone()).unwrap();
+    let vector = vector_records(&manifest, &v).remove(0);
+    let record = || ReplayRecord::from_ssz_bytes(&vector).unwrap();
+    let mut long = record();
+    long.original_input = OriginalBytes::new((0..5000).map(|i| (i * 7) as u8).collect()).unwrap();
+    let mut bids = record();
+    for _ in 0..2 {
+        let r = record();
+        bids.other_bids
+            .push(SignedBid {
+                bid: r.bid,
+                signature: r.bid_signature,
+                descriptor: r.descriptor,
+            })
+            .unwrap();
+    }
+    let mut empty = record();
+    empty.original_input = OriginalBytes::default();
+
+    let mut decoded = 0;
+    let mut check = |bytes: &[u8]| {
+        if let Ok(r) = ReplayRecord::from_ssz_bytes(bytes) {
+            assert_eq!(is_canonical(&r, bytes), r.as_ssz_bytes() == bytes);
+            decoded += 1;
+        }
+    };
+    for encoded in [
+        vector.clone(),
+        long.as_ssz_bytes(),
+        bids.as_ssz_bytes(),
+        empty.as_ssz_bytes(),
+    ] {
+        check(&encoded);
+        // The fixed part, then `other_bids`, `original_input` and `body`.
+        // Change every byte of the fixed part and the bytes around each end.
+        let r = ReplayRecord::from_ssz_bytes(&encoded).unwrap();
+        let body = encoded.len() - r.body.as_ssz_bytes().len();
+        let input = body - r.original_input.len();
+        let fixed = input - r.other_bids.as_ssz_bytes().len();
+        let mut positions: Vec<usize> = (0..fixed).collect();
+        for edge in [fixed, input, body, encoded.len()] {
+            positions.extend(edge.saturating_sub(40)..(edge + 40).min(encoded.len()));
+        }
+        for at in positions {
+            for mask in [0x01, 0x80, 0xff] {
+                let mut changed = encoded.clone();
+                changed[at] ^= mask;
+                check(&changed);
+                // Against the unchanged record, any difference outside
+                // `original_input` (taken from `bytes` by decoding) is found.
+                assert!(
+                    (input..body).contains(&at) || !is_canonical(&r, &changed),
+                    "byte {at}"
+                );
+            }
+        }
+        // Bytes added and removed at the end and at each field boundary.
+        for at in [fixed, input, body, encoded.len()] {
+            let mut changed = encoded.clone();
+            changed.insert(at, 0);
+            check(&changed);
+            assert!(!is_canonical(&r, &changed));
+            let mut changed = encoded.clone();
+            changed.remove(at - 1);
+            check(&changed);
+            assert!(!is_canonical(&r, &changed));
+        }
+        // Each four bytes of the fixed part that may be an offset, moved.
+        for at in 0..fixed - 3 {
+            let offset = u32::from_le_bytes(encoded[at..at + 4].try_into().unwrap()) as usize;
+            if offset < fixed || offset > encoded.len() {
+                continue;
+            }
+            for delta in [-1i32, 1, 4] {
+                let mut changed = encoded.clone();
+                changed[at..at + 4]
+                    .copy_from_slice(&((offset as i32 + delta) as u32).to_le_bytes());
+                check(&changed);
+            }
+        }
+    }
+    assert!(decoded > 1000, "{decoded} changed records decode");
 }

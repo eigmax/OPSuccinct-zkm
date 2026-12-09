@@ -19,6 +19,98 @@ const MAX_RECORD_BYTES: u32 = 2 << 20;
 /// Bytes hashed before a record: its domain, height and length.
 const RECORD_PREFIX_BYTES: usize = 32 + 8 + 4;
 
+/// Whether `bytes`, which decoded to `record`, is the SSZ encoding of
+/// `record`: `record.as_ssz_bytes() == bytes`, without encoding
+/// `original_input`.
+///
+/// The derived `as_ssz_bytes` writes a container as its fixed part, where a
+/// variable-length field is the offset of its bytes, followed by the bytes of
+/// the variable-length fields in order. It appends `original_input`, nearly
+/// all of a record, one byte per call. This builds the fixed part the same way
+/// and compares it and every other variable-length field with `bytes`, and
+/// the total length.
+///
+/// `original_input` itself needs no comparison. When the fixed parts are
+/// equal, the offsets in `bytes` are the encoding's, so the decoder
+/// (`ssz::SszDecoderBuilder`) took `original_input` from the very range the
+/// encoding puts it in; a byte list decodes from (`VariableList<u8, _>`) and
+/// encodes to its bytes unchanged.
+pub fn is_canonical(record: &ReplayRecord, bytes: &[u8]) -> bool {
+    /// The encoding so far: the fixed part, and per variable-length field the
+    /// position of its offset in the fixed part and its bytes if they are
+    /// compared, else only their length.
+    #[derive(Default)]
+    struct Parts {
+        fixed: Vec<u8>,
+        variable: Vec<(usize, Option<Vec<u8>>, usize)>,
+    }
+    impl Parts {
+        fn field<T: Encode>(&mut self, field: &T) {
+            if T::is_ssz_fixed_len() {
+                field.ssz_append(&mut self.fixed);
+            } else {
+                let encoded = field.as_ssz_bytes();
+                let len = encoded.len();
+                self.variable.push((self.fixed.len(), Some(encoded), len));
+                self.fixed
+                    .extend_from_slice(&[0; ssz::BYTES_PER_LENGTH_OFFSET]);
+            }
+        }
+        fn byte_list(&mut self, len: usize) {
+            self.variable.push((self.fixed.len(), None, len));
+            self.fixed
+                .extend_from_slice(&[0; ssz::BYTES_PER_LENGTH_OFFSET]);
+        }
+    }
+    // Every field, in declaration order.
+    let ReplayRecord {
+        open,
+        open_signature,
+        descriptor,
+        bid,
+        bid_signature,
+        other_bids,
+        selection,
+        selection_signature,
+        original_input,
+        body,
+        header,
+        signature,
+    } = record;
+    let mut parts = Parts::default();
+    parts.field(open);
+    parts.field(open_signature);
+    parts.field(descriptor);
+    parts.field(bid);
+    parts.field(bid_signature);
+    parts.field(other_bids);
+    parts.field(selection);
+    parts.field(selection_signature);
+    parts.byte_list(original_input.len());
+    parts.field(body);
+    parts.field(header);
+    parts.field(signature);
+
+    let Parts {
+        mut fixed,
+        variable,
+    } = parts;
+    let mut end = fixed.len();
+    for (at, encoded, len) in variable {
+        fixed[at..at + ssz::BYTES_PER_LENGTH_OFFSET].copy_from_slice(&ssz::encode_length(end));
+        let Some(next) = end.checked_add(len) else {
+            return false;
+        };
+        if let Some(encoded) = encoded
+            && bytes.get(end..next) != Some(&encoded[..])
+        {
+            return false;
+        }
+        end = next;
+    }
+    end == bytes.len() && bytes[..fixed.len()] == fixed
+}
+
 /// Accumulates the records of one Batch in order, checking each against the
 /// Manifest and the record before it.
 pub struct Replay<'a> {
@@ -63,7 +155,7 @@ impl<'a> Replay<'a> {
         ensure!(len <= MAX_RECORD_BYTES, "oversized record");
         let r = ReplayRecord::from_ssz_bytes(bytes)
             .map_err(|e| anyhow!("invalid record SSZ: {e:?}"))?;
-        ensure!(r.as_ssz_bytes() == bytes, "noncanonical record");
+        ensure!(is_canonical(&r, bytes), "noncanonical record");
         let h = &r.header;
         let height = self
             .manifest
@@ -90,7 +182,8 @@ impl<'a> Replay<'a> {
         );
 
         self.preimage.truncate(32);
-        self.preimage.reserve(RECORD_PREFIX_BYTES - 32 + bytes.len());
+        self.preimage
+            .reserve(RECORD_PREFIX_BYTES - 32 + bytes.len());
         self.preimage.extend_from_slice(&height.to_be_bytes());
         self.preimage.extend_from_slice(&len.to_be_bytes());
         self.preimage.extend_from_slice(bytes);

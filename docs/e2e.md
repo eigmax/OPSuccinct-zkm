@@ -154,7 +154,7 @@ DA proof:
 `latestAcceptedHeight` moved to 5. Height 5 is the one with a rejected
 candidate.
 
-## A full Batch: not proven
+## A full Batch: only its DA proof
 
 A second devnet held one Batch filled to capacity: heights 1..=39, 133
 blobs, published in full. The service split it into one DA proof (17 MB of
@@ -162,7 +162,7 @@ input) and four state proofs (heights 1..=10, 11..=20, 21..=30, 31..=39),
 the last three resuming inside the Batch. The limit is 16 MiB of encoded
 Batch, which is 133 blobs of 126,976 bytes.
 
-No proof of it was made. The GPU server ran out of device memory on the
+No proof of it was made in that run. The GPU server ran out of device memory on the
 32 GB card, in the DA proof and in the state proof of heights 1..=10:
 
 ```
@@ -184,9 +184,27 @@ this looks like a limit of the GPU prover on a program with this many
 BLS12-381 field operations, not of the settings. Not tried: another version
 of the GPU server, a card with more memory, the CPU prover.
 
+The DA program then took 4.91 billion cycles for this Batch. It was reduced
+afterwards to 142 million (see [`guest/da`](../guest/da/README.md)), and the
+DA proof of a full Batch was made on the same kind of card, with the default
+shard settings. It was proven alone, from the Batch of Metis
+`spec/testvectors/settlement-capacity/history.tar.gz`, not through the
+service on a devnet:
+
+| Batch content | Cycles | Compressed proof |
+| --- | --- | --- |
+| The archive's, mostly zero bytes | 142,088,588 | 63 s, the first proof after the GPU server started |
+| Pseudo-random bytes | 179,360,096 | 39 s |
+
+Both proofs verify under the program's key. The highest memory in use the
+GPU server logged was about 16 GB.
+
+The state proofs of a full Batch were not tried again, and no full Batch was
+settled.
+
 ## Not covered
 
-- A proof of a full Batch (see above).
+- The state proofs and the settlement of a full Batch (see above).
 - A PLONK aggregation proof.
 - A multisig or timelock as upgrade owner with the real verifier.
 - reth as the L1 execution node.

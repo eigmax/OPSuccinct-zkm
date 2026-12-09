@@ -26,9 +26,9 @@ exactly the ReplayRecords the Manifest commits to.
 - Per blob: the KZG commitment is the one its versioned hash commits to
   (`0x01 ‖ sha256(commitment)[1..]`; the point must be on the curve and in the
   subgroup), and the KZG proof opens it to `y` at `z`. All openings of the
-  Batch are checked with one batched pairing check (`kzg-rs`
-  `verify_kzg_proof_batch`, Ethereum trusted setup). Since `z` depends on the
-  whole blob, a proof for other data fails.
+  Batch are checked with one batched pairing check (the equation and
+  challenge of `kzg-rs` `verify_kzg_proof_batch`, Ethereum trusted setup).
+  Since `z` depends on the whole blob, a proof for other data fails.
 - The BatchStream splits into Segments that each decode exactly (NONE or Zstd,
   no dictionary, bounded window), within the 4 MiB Segment and 16 MiB Batch
   limits, with exact record counts and no trailing bytes.
@@ -69,7 +69,7 @@ Needs the `zkm` Rust toolchain and clang (for `blst`, a C dependency of
 ```sh
 guest/build.sh da
 cargo run --release -p metis-host --bin execute-da -- \
-    guest/da/target/mipsel-zkm-zkvm-elf/release/metis-da-program [archive]
+    guest/da/target/mipsel-zkm-zkvm-elf/release/metis-da-program [archive [dense]]
 ```
 
 `execute-da` checks the committed bytes against `metis_da::verify`. Without an
@@ -77,9 +77,12 @@ archive it runs the Metis `spec/testvectors/da/segment` vector (one record, one
 Zstd Segment, one blob), with KZG proofs from `c-kzg`. With Metis
 `spec/testvectors/settlement-capacity/history.tar.gz` it runs that archive's
 Batch (39 heights, 133 blobs, the 16 MiB maximum) with the commitments and
-proofs Metis's Go publisher computed. Native tests: `cargo test -p metis-da`;
-they also reject a changed commitment or proof, and proofs made for another
-settlement instance.
+proofs Metis's Go publisher computed. That Batch's records are mostly zero
+bytes (2232 of its 544768 field elements are not zero); with `dense` as a
+third argument, `execute-da` replaces every record's `original_input` with
+pseudo-random bytes and recomputes the commitments and proofs with `c-kzg`.
+Native tests: `cargo test -p metis-da`; they also reject a changed commitment
+or proof, and proofs made for another settlement instance.
 
 Patches in this workspace (`Cargo.toml`):
 
@@ -101,34 +104,80 @@ In the Ziren executor:
 
 | Batch | Blobs | Cycles | Blob checks | KZG batch check | Decode and replay |
 | --- | --- | --- | --- | --- | --- |
-| Metis `spec/testvectors/da/segment` | 1 | 22.7M | 4.6M | 17.9M | 0.2M |
-| Metis `settlement-capacity` | 133 | 1.22B | 468M | 307M | 444M |
+| Metis `spec/testvectors/da/segment` | 1 | 5.8M | 0.5M | 4.2M | 0.2M |
+| Metis `settlement-capacity` | 133 | 142.1M | 65.3M | 12.0M | 64.0M |
+| Metis `settlement-capacity`, `dense` | 133 | 179.4M | 102.1M | 12.5M | 64.0M |
 
 Blob checks are the challenge, the 4096-point evaluation, `keccak256(blob)`,
-the versioned hash and point decompression, about 3.5M cycles per blob. The KZG
-check is about 18M cycles per Batch (two pairings) plus about 2.2M per blob
-(the multi-scalar multiplications). Before the KZG check moved into the guest,
-the one-blob vector cost 5.17M cycles; unchanged Metis `bind_replay` with
-software keccak and ark-ff costs 130.8M on it.
+the payload, the versioned hash and point decoding. The rest of the one-blob
+run is mostly the evaluation domain (1.0M, once per Batch). Per part, on the
+`dense` Batch:
+
+| Part | Cycles |
+| --- | --- |
+| Blob evaluation (100 per field element) | 54.4M |
+| Element checks and payload (47 per field element) | 25.6M |
+| `keccak256(blob)` | 14.4M |
+| Decoding and subgroup check of 266 points | 7.2M |
+| KZG: two pairings | 4.1M |
+| KZG: challenge powers (`kzg-rs` `compute_r_powers`) | 2.5M |
+| KZG: both linear combinations | 5.9M |
+| Segment decoding | 16.8M |
+| Record hashes | 27.5M |
+| Record SSZ decoding | 18.1M |
+| Record canonical-SSZ check | 0.5M |
+
+On the Batch as recorded, the evaluation is 18.9M (zero elements are skipped)
+and the linear combinations 5.4M; the other parts are the same.
+
+With the previous evaluation (batch inversion, five `uint256_mulmod` calls
+per element, software addition), `kzg-rs` `verify_kzg_proof_batch` and
+`as_ssz_bytes() == bytes` as the canonical check, the recorded Batch cost
+1218.8M cycles, the `dense` one 1316.9M and the one-blob vector 22.7M. Unchanged Metis `bind_replay` with software keccak and ark-ff
+costs 130.8M on the one-blob vector.
 
 What makes the difference:
 
-- Blob evaluation is reimplemented in [`crates/da`](../../crates/da/src/fr.rs):
-  multiplication runs on the `uint256_mulmod` precompile (the BLS12-381 scalar
-  field is 255 bits); blob elements, whose high byte is zero, are used without
-  reduction; roots of unity are computed once per Batch; zero values (padding)
-  are skipped. `tests/equivalence.rs` checks the result equals Metis
-  `Position::bind` and `bind_replay` byte for byte.
+- Blob evaluation is reimplemented in [`crates/da`](../../crates/da/src/fr.rs).
+  A blob element costs four `uint256_mulmod` calls and one addition, which is a
+  call of the BLS12-381 base field addition precompile (the sum of two scalars
+  does not reach that modulus). The terms `v_i/(z/ω_i - 1)` are summed as one
+  fraction, so there is one inversion per blob and no batch inversion. Blob
+  elements, whose high byte is zero, are used without reduction; roots of unity
+  are computed once per Batch; zero elements are skipped. The 512-bit challenge
+  is reduced with three multiplications. `tests/equivalence.rs` checks the
+  results equal Metis `Position::bind` and `bind_replay` byte for byte, and
+  ark-ff.
 - `alloy_primitives::keccak256` runs on the keccak sponge precompile
-  (`native-keccak` feature, `native_keccak256` in `src/main.rs`).
-
+  (`native-keccak` feature, `native_keccak256` in `src/main.rs`). The challenge
+  transcript is hashed with two such calls rather than the streaming hasher,
+  which stays in software (about 0.3M cycles per blob).
+- The KZG batch check is reimplemented in
+  [`crates/da`](../../crates/da/src/kzg.rs) with the challenge powers and the
+  pairing equation of `kzg-rs`. `Σ r^i·y_i` multiplies the generator once, and
+  both sides of the equation are accumulated in one pass over the scalar bits
+  on affine points, one G1 precompile call per addition or doubling, where
+  `kzg-rs` runs three bucketed multi-scalar multiplications in projective
+  coordinates over field precompile calls (307M cycles on the recorded Batch).
+  Commitments and proofs are checked to be in the subgroup by multiplying by
+  the group order on the same precompiles (15.5M before, in the 7.2M now).
+  `tests/kzg.rs` checks the decisions and the decoding against `kzg-rs` and
+  `bls12_381`.
 - The replay commitment is reimplemented in
   [`crates/da`](../../crates/da/src/replay.rs): each record is hashed with one
   `keccak256` call, on the precompile. Metis `ReplayAccumulator` uses the
-  streaming `Keccak256`, which stays in software at about 29M cycles per
-  128 KiB; with it the maximum Batch cost 4.91B cycles, 4.14B of them for
-  decoding and replay. `tests/equivalence.rs` checks the digests equal Metis's.
+  streaming `Keccak256`; with it the maximum Batch cost 4.91B cycles, 4.14B of
+  them for decoding and replay. `tests/equivalence.rs` checks the digests equal
+  Metis's.
+- The canonical-SSZ check of a record compares its fixed part and small
+  variable-length fields with the input instead of encoding the whole record
+  again (376M cycles before: `as_ssz_bytes` appends `original_input` a byte per
+  call, 232M, and the comparison of unaligned buffers is bytewise, 144M).
+  `original_input` is not compared: with equal offsets, decoding took it from
+  the range the encoding puts it in, and a byte list decodes and encodes
+  unchanged. `tests/equivalence.rs` checks the result equals
+  `as_ssz_bytes() == bytes`.
 
-Of the 444M for decoding and replay of the maximum Batch, 376M is the check
-that each record is canonical SSZ (it is encoded again and compared), 32M the
-record hashes, 18M SSZ decoding and 17M segment decoding.
+Precompile calls on the `dense` Batch: 2.23M `uint256_mulmod`, 0.57M base
+field operations and 97 thousand G1 additions and doublings, where the
+previous implementation made 2.78M, 5.11M and 36 thousand.
