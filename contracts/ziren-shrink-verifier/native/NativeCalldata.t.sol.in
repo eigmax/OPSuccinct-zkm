@@ -7,7 +7,7 @@ import {KoalaBear as F} from "../src/KoalaBear.sol";
 contract NativeCalldataTest {
     function field(bytes32 seed,uint256 i) private pure returns(uint256 value){
         uint256 raw=uint256(keccak256(abi.encode(seed,i)));
-        for(uint256 j;j<4;++j)value|=(uint256(uint32(raw>>(32*j)))%F.P)<<(32*j);
+        for(uint256 j;j<5;++j)value|=(uint256(uint32(raw>>(32*j)))%F.P)<<(32*j);
     }
     function dot(bytes calldata source,uint256 offset,uint256[] memory weights) external pure returns(uint256){
         return N.firstDotCalldata(source,offset,weights);
@@ -26,17 +26,17 @@ contract NativeCalldataTest {
         for(uint256 i;i<n;++i){
             uint256 x=uint256(keccak256(abi.encode(seed,i,1)))%F.P;uint256 w=field(seed,i);
             weights[2*i]=uint256(uint32(w))|(uint256(uint32(w>>32))<<80)|(uint256(uint32(w>>64))<<160);
-            weights[2*i+1]=w>>96;expected=F.add(expected,F.scale(w,x));
+            weights[2*i+1]=uint256(uint32(w>>96))|((w>>128)<<80);expected=F.add(expected,F.scale(w,x));
             for(uint256 j;j<4;++j)source[offset+4*i+j]=bytes1(uint8(x>>(8*j)));
         }
         require(this.dot(source,offset,weights)==expected,"calldata scalar dot mismatch");
     }
     function testFuzzCalldataDecodeMatchesOriginal(bytes32 seed,uint8 length,uint8 alignment) public view {
         uint256 n=uint256(length)%33;uint256 offset=uint256(alignment)%65;
-        bytes memory source=new bytes(offset+16*n+19);uint256[] memory expected=new uint256[](n);
+        bytes memory source=new bytes(offset+20*n+19);uint256[] memory expected=new uint256[](n);
         for(uint256 i;i<n;++i){
             uint256 value=field(seed,i);expected[i]=value;
-            for(uint256 j;j<16;++j)source[offset+16*i+j]=bytes1(uint8(value>>(8*j)));
+            for(uint256 j;j<20;++j)source[offset+20*i+j]=bytes1(uint8(value>>(8*j)));
         }
         uint256[] memory actual=this.decode(source,offset,n);
         require(keccak256(abi.encode(actual))==keccak256(abi.encode(expected)),"calldata scalar decode mismatch");

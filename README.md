@@ -15,11 +15,10 @@ Cargo dependency; OPSuccinct supplies the exporter, on-chain verifier and bridge
 | [L1 anchor authentication](docs/l1-anchor.md) | How a settlement proof authenticates the L1 anchors of its replay without a light client: the registered checkpoint, the execution chain, and what changes from Gloas on |
 | [Reproduction](docs/development.md) | Generate a Ziren proof, export, build and verify on a local EVM |
 
-The Solidity backend verifies `CompactShrink<Keccak256Suite>` proofs of the
-Ziren revision before 2.1, whose challenges are in the quartic extension. Cargo
-now pins Ziren 2.1, which uses the quintic extension: the exporter encodes its
-proofs (wire format v2), but the Solidity backend and its Python reference do
-not verify them yet.
+The Solidity backend verifies `CompactShrink<Keccak256Suite>` proofs of
+Ziren 2.1, the revision Cargo pins, whose challenges are in the quintic
+extension (wire format v2). It does not verify proofs of earlier revisions,
+whose challenges are in the quartic extension.
 Metis `L1Settlement` calls an `IZKMVerifier` of [zkm-contracts](https://github.com/ProjectZKM/zkm-contracts),
 which Metis takes as its own dependency: `verifyProof(aggregationVkey, publicValues, proof)`
 on the verifier address it was deployed with, normally a `ZKMVerifierGateway` that

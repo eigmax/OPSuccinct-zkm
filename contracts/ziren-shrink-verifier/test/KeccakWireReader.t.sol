@@ -28,7 +28,7 @@ contract KeccakWireReaderTest {
         bytes32 b = keccak256("b");
         bytes32 root = keccak256(abi.encodePacked(a, b));
         bytes memory packet =
-            abi.encodePacked(hex"5a4b45540102", id, hex"030000", a, hex"00", b, hex"0200000100000001000200");
+            abi.encodePacked(hex"5a4b45540202", id, hex"030000", a, hex"00", b, hex"0200000100000001000200");
         require(reader.readWitnessDigest(packet) == keccak256(abi.encodePacked(a, b, root)));
         bytes memory bad = bytes.concat(packet);
         bad[107] = 0x02; // branch refers to itself
@@ -51,7 +51,7 @@ contract KeccakWireReaderTest {
         ranges[0] = uint64(2) << 32;
         KeccakWireReader reader = new KeccakWireReader(id, 2, 2, 1, ranges);
         bytes memory fields = hex"0100000002000000";
-        bytes memory packet = abi.encodePacked(hex"5a4b45540102", id, fields, hex"01000100000000");
+        bytes memory packet = abi.encodePacked(hex"5a4b45540202", id, fields, hex"01000100000000");
         require(reader.readWitnessDigest(packet) == keccak256(abi.encodePacked(fields, keccak256(fields))));
     }
 
@@ -63,7 +63,7 @@ contract KeccakWireReaderTest {
             fields[i] = bytes1(uint8(x >> (8 * i)));
             fields[i + 4] = bytes1(uint8(y >> (8 * i)));
         }
-        bytes memory packet = abi.encodePacked(hex"5a4b45540100", id, fields);
+        bytes memory packet = abi.encodePacked(hex"5a4b45540200", id, fields);
         (bool ok, bytes memory result) = address(reader).staticcall(abi.encodeCall(reader.readWitnessDigest, (packet)));
         require(ok == (x < 0x7f000001 && y < 0x7f000001), "field canonicality mismatch");
         if (ok) require(abi.decode(result, (bytes32)) == keccak256(fields), "little-endian stream mismatch");

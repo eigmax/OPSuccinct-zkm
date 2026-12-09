@@ -37,7 +37,8 @@ contract NativeQueryEvaluator is NativeClosingEvaluator,INativeQueryEvaluator {
         external pure returns(uint256[] memory values) {
         if(point.length>24)revert InvalidClosingInput();
         for(uint256 i;i<point.length;++i)if(!F.canonical(point[i]))revert InvalidClosingInput();
-        uint256 width=1<<point.length;uint256 stride=16*width;
+        // One row is 2^fold extensions of five LE32 lanes.
+        uint256 width=1<<point.length;uint256 stride=20*width;
         if(fields.length%stride!=0)revert InvalidClosingInput();
         Wire.validateFields(fields,0,fields.length/4);
         bytes memory packed=fields;uint256[] memory coordinates=point;

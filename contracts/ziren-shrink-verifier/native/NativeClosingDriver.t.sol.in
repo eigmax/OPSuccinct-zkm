@@ -25,7 +25,7 @@ contract NativeClosingDriverTest {
         uint256[] memory r=new uint256[](2);r[0]=7;r[1]=9;
         uint256[] memory poly=new uint256[](32);for(uint256 i;i<32;++i)poly[i]=i+1;
         uint256[] memory requests=new uint256[](1);
-        requests[0]=1|(uint256(7)<<128)|(uint256(1)<<136)|(uint256(3)<<160);
+        requests[0]=1|(uint256(7)<<160)|(uint256(1)<<168)|(uint256(3)<<192);
         return abi.encodeCall(C.evaluate,(r,poly,requests));
     }
     function writeWord(bytes memory data,uint256 at,uint256 value) private pure {
@@ -54,16 +54,20 @@ contract NativeClosingDriverTest {
         bytes memory bad=frame();writeWord(bad,4,offset);rejected(bad);
     }
     function testNativeDriverRejectsUpperLanesAndReservedHeaderBits() public view {
-        uint256[7] memory offsets=[uint256(132),164,228,1252+32,1252+32,1252+32,1252+32];
-        uint256[7] memory values=[uint256(1)<<128,0x7f000001,uint256(1)<<255,
-            uint256(1)|(uint256(7)<<128)|(uint256(1)<<136)|(uint256(1)<<137),
-            uint256(1)|(uint256(7)<<128)|(uint256(1)<<136)|(uint256(1)<<192),
-            uint256(1)|(uint256(7)<<128)|(uint256(1)<<136)|(uint256(0x7f000001)<<160),
-            uint256(1)|(uint256(7)<<128)];
+        // Randomness, polynomial and request coefficient each also carry a
+        // case whose only fault is a fifth lane equal to p.
+        uint256[11] memory offsets=[uint256(132),132,164,228,228,1252+32,1252+32,1252+32,1252+32,1252+32,1252+32];
+        uint256[11] memory values=[uint256(1)<<160,uint256(0x7f000001)<<128,0x7f000001,uint256(1)<<255,uint256(0x7f000001)<<128,
+            uint256(1)|(uint256(7)<<160)|(uint256(1)<<168)|(uint256(1)<<169),
+            uint256(1)|(uint256(7)<<160)|(uint256(1)<<168)|(uint256(1)<<224),
+            uint256(1)|(uint256(7)<<160)|(uint256(1)<<168)|(uint256(0x7f000001)<<192),
+            (uint256(0x7f000001)<<128)|(uint256(7)<<160)|(uint256(1)<<168)|(uint256(3)<<192),
+            uint256(0x7f000001)|(uint256(7)<<160)|(uint256(1)<<168)|(uint256(3)<<192),
+            uint256(1)|(uint256(7)<<160)];
         for(uint256 i;i<offsets.length;++i){bytes memory bad=frame();writeWord(bad,offsets[i],values[i]);rejected(bad);}
     }
     function testNativeDriverMaximalLanesAcrossPolynomialShapes() public view {
-        uint256 maximum=(F.P-1)*0x1000000010000000100000001;
+        uint256 maximum=(F.P-1)*0x100000001000000010000000100000001;
         for(uint256 log;log<7;++log){
             uint256 n=24-log;
             uint256[] memory r=new uint256[](n);for(uint256 i;i<n;++i)r[i]=maximum;
@@ -73,7 +77,7 @@ contract NativeClosingDriverTest {
                 uint256 k=dims[d];uint256 x=edge==2?F.P-1:edge;uint256 power=x;uint256 factor=1;
                 for(uint256 j;j<k;++j){factor=F.mul(factor,F.add(F.sub(1,maximum),F.scale(maximum,power)));power=mulmod(power,power,F.P);}
                 uint256[] memory requests=new uint256[](1);
-                requests[0]=maximum|((k+log)<<128)|(uint256(1)<<136)|(x<<160);
+                requests[0]=maximum|((k+log)<<160)|(uint256(1)<<168)|(x<<192);
                 uint256 expected=F.mul(maximum,F.mul(factor,F.hornerBase(poly,power)));
                 require(evaluator.evaluate(r,poly,requests)==expected,"native closing maximal-lane mismatch");
             }

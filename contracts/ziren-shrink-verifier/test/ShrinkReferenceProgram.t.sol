@@ -14,7 +14,7 @@ contract ShrinkReferenceProgramTest {
     }
 
     function wire() private pure returns (bytes memory) {
-        return abi.encodePacked(bytes4(0x5a4b4554), bytes1(0x01), bytes1(0x00), PROFILE);
+        return abi.encodePacked(bytes4(0x5a4b4554), bytes1(0x02), bytes1(0x00), PROFILE);
     }
 
     function assertByte(uint256 index, uint256 value) private pure returns (bytes memory) {

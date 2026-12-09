@@ -18,9 +18,11 @@ text = (root / "foundry.toml").read_text()
 text = text.replace('src = "src"', "src = " + json.dumps(str(root / "src")))
 text = text.replace('test = "test"', "test = " + json.dumps(str(root / "test")))
 text = text.replace("fs_permissions = []", 'fs_permissions = [{ access = "read", path = ' + json.dumps(str(fixture)) + " }]")
+# The scratch root holds only this config: every source path is absolute.
+text = text.replace("../lib/zkm-contracts", str(root.parent / "lib" / "zkm-contracts"))
 config.write_text(text)
 subprocess.run([sys.executable, str(root / "test-compiler.py"), str(fixture)], check=True)
 forge = shutil.which("forge")
 if not forge:
     raise RuntimeError("Put the Foundry bin directory on PATH")
-sys.exit(subprocess.call([forge, "test", "--root", str(root), "--config-path", str(config), *sys.argv[1:]]))
+sys.exit(subprocess.call([forge, "test", "--root", str(config.parent), *sys.argv[1:]]))

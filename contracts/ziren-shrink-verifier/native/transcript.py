@@ -8,20 +8,11 @@ def _replace(source,name,replacement):
 
 
 def native_transcript(source):
-    original_check='''        require(
-            uint32(e) < 0x7f000001 && uint32(e >> 32) < 0x7f000001 && uint32(e >> 64) < 0x7f000001
-                && uint32(e >> 96) < 0x7f000001,
-            "canonical transcript extension"
-        );'''
+    # The extension observation keeps the reference library's complete
+    # canonical predicate (five lanes and no upper bits) and byte order.
+    original_check='require(F.canonical(e), "canonical transcript extension");'
     assert source.count(original_check)==1
-    source=source.replace(original_check,'''        bool valid;
-        assembly("memory-safe") {
-            // Original API checks only the four low lanes. An existing sign
-            // bit rejects immediately; otherwise the biased sum cannot carry
-            // between lanes and its sign bit identifies exactly x>=p.
-            valid:=iszero(and(or(e,add(and(e,0xffffffffffffffffffffffffffffffff),0x00ffffff00ffffff00ffffff00ffffff)),0x80000000800000008000000080000000))
-        }
-        require(valid,"canonical transcript extension");''',1)
+    assert source.count('append(s, F.reverse(e), 20);')==1
     resume='''    function resume(bytes32 digest, bytes memory buffered, uint256 wordsLeft) internal pure returns (State memory s) {
         require(buffered.length < 100 && wordsLeft <= 8, "transcript shape");
         s.digest = digest;
@@ -75,6 +66,7 @@ def native_transcript(source):
         r |= sample(s) << 32;
         r |= sample(s) << 64;
         r |= sample(s) << 96;
+        r |= sample(s) << 128;
     }'''
     for name,text in (('resume',resume),('append',append),('word',word),('sampleE',sample)):
         source=_replace(source,name,text)

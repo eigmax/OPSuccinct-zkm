@@ -266,14 +266,15 @@ library StackedWhir {
             }
         } else {
             Leaf memory leaf = p.openings[r][q];
-            checkMerkle(leaf, p.roots[r - 1], index, w.domainLog, 1, 4 << fold);
+            // A round leaf is one row of 2^fold extensions, five LE32 limbs each.
+            checkMerkle(leaf, p.roots[r - 1], index, w.domainLog, 1, 5 << fold);
             if (leaf.source.length != 0) {
                 values = F.packedExtensions(leaf.source, leaf.offset, 1 << fold);
             } else {
                 values = new uint256[](1 << fold);
                 for (uint256 j; j < values.length; ++j) {
-                    for (uint256 k; k < 4; ++k) {
-                        values[j] |= leaf.values[0][4 * j + k] << (32 * k);
+                    for (uint256 k; k < 5; ++k) {
+                        values[j] |= leaf.values[0][5 * j + k] << (32 * k);
                     }
                 }
             }

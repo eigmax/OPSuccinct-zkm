@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use p3_field::{BasedVectorSpace, PrimeCharacteristicRing, PrimeField32, PrimeField64};
+use p3_field::{BasedVectorSpace, Field, PrimeCharacteristicRing, PrimeField32, PrimeField64};
 use p3_keccak::Keccak256Hash;
 use p3_symmetric::{CryptographicHasher, MerkleCap};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,7 @@ fn root_felts(root: &[u8; 32]) -> [F; 8] {
 
 use zkm_pcs::shard_level::shard_proof::{EvaluationProof, FoldOrientation, JaggedShardProof};
 use zkm_pcs::shard_level::types::PartialSumcheckProof;
+use zkm_pcs::shard_level::univariate_skip::{SKIP_BITS, SKIP_POLY_LEN, SKIP_SIZE};
 use zkm_pcs::{ShardProof, StarkVerifyingKey};
 
 const MAGIC: &[u8; 4] = b"ZKET";
@@ -687,6 +688,128 @@ impl Visit for PartialSumcheckProof<E> {
     }
 }
 
+/// The zerocheck sumcheck, whose first message is the univariate skip: a
+/// polynomial of `SKIP_POLY_LEN` coefficients that sums to the claim over the
+/// order-`SKIP_SIZE` subgroup, followed by ordinary rounds. The reduced point
+/// repeats the skip challenge in its last `SKIP_BITS` coordinates.
+///
+/// A derived profile omits the skip message's constant coefficient, each later
+/// round's linear coefficient, the repeated coordinates and the final
+/// evaluation; the identities the verifier checks define all of them.
+fn visit_zerocheck(proof: &mut PartialSumcheckProof<E>, t: &mut Tape) -> Result<()> {
+    if !t.derived {
+        return proof.visit(t);
+    }
+    t.label("zerocheck/skip/derived-c0-c1-point-and-final-eval");
+    let rounds = proof.univariate_polys.len();
+    ensure(
+        rounds >= 1 && proof.point_and_eval.0.len() == rounds - 1 + SKIP_BITS,
+        "zerocheck point/round count",
+    )?;
+    let original_claim = proof.claimed_sum;
+    let original_point = proof.point_and_eval.0.clone();
+    proof.claimed_sum.visit(t)?;
+    // Coordinates of the ordinary rounds, then the skip challenge once.
+    for coordinate in proof.point_and_eval.0.iter_mut().take(rounds) {
+        coordinate.visit(t)?;
+    }
+    let skip = proof.point_and_eval.0[rounds - 1];
+    for (coordinate, original) in proof.point_and_eval.0[rounds..]
+        .iter_mut()
+        .zip(&original_point[rounds..])
+    {
+        if t.decoding {
+            *coordinate = skip;
+        } else {
+            ensure(
+                *original == original_point[rounds - 1],
+                "zerocheck skip coordinates",
+            )?;
+            if t.zero {
+                *coordinate = E::ZERO;
+            }
+        }
+    }
+    let (mut claim, point) = if t.decoding {
+        (proof.claimed_sum, proof.point_and_eval.0.clone())
+    } else {
+        (original_claim, original_point)
+    };
+    let horner = |coefficients: &[E], x: E| {
+        coefficients
+            .iter()
+            .rev()
+            .fold(E::ZERO, |sum, &c| sum * x + c)
+    };
+    t.integer(rounds);
+    for (round, poly) in proof.univariate_polys.iter_mut().enumerate() {
+        let original = poly.coefficients.clone();
+        let n = original.len();
+        // The omitted coefficient: the constant one of the skip message, the linear one afterwards.
+        let omitted = usize::from(round != 0);
+        ensure(
+            if round == 0 {
+                n == SKIP_POLY_LEN
+            } else {
+                n >= 2
+            },
+            "unsupported zerocheck polynomial",
+        )?;
+        t.integer(n);
+        for (i, coefficient) in poly.coefficients.iter_mut().enumerate() {
+            if i != omitted {
+                coefficient.visit(t)?;
+            }
+        }
+        let mut coefficients = if t.decoding {
+            poly.coefficients.clone()
+        } else {
+            original
+        };
+        let value = if round == 0 {
+            // SKIP_SIZE * (c_0 + c_16 + c_32 + ...) is the claim.
+            claim * E::from_u32(SKIP_SIZE as u32).inverse()
+                - coefficients
+                    .iter()
+                    .step_by(SKIP_SIZE)
+                    .skip(1)
+                    .copied()
+                    .sum::<E>()
+        } else {
+            claim - coefficients[0].double() - coefficients.iter().skip(2).copied().sum::<E>()
+        };
+        if t.decoding {
+            poly.coefficients[omitted] = value;
+        } else {
+            ensure(coefficients[omitted] == value, "zerocheck round identity")?;
+            if t.zero {
+                poly.coefficients[omitted] = E::ZERO;
+            }
+        }
+        coefficients[omitted] = value;
+        // Round 0 is evaluated at the skip challenge; round i at the coordinate
+        // the verifier inserted in front of the earlier ones.
+        let alpha = if round == 0 {
+            point[rounds - 1]
+        } else {
+            point[rounds - 1 - round]
+        };
+        claim = horner(&coefficients, alpha);
+    }
+    if t.decoding {
+        proof.point_and_eval.1 = claim;
+    } else {
+        ensure(
+            proof.point_and_eval.1 == claim,
+            "zerocheck final evaluation",
+        )?;
+        if t.zero {
+            proof.point_and_eval.1 = E::ZERO;
+        }
+    }
+    Ok(())
+}
+
 fn prep_order(vk: &StarkVerifyingKey<SC>) -> Vec<String> {
     vk.chip_information
         .iter()
@@ -755,7 +878,7 @@ fn visit_parts(
     // The split() precondition binds both aliases, and decode restores them.
     t.label("inner-PV-alias/derived-main-seed");
     s.logup_gkr_proof.visit(t)?;
-    s.zerocheck_proof.visit(t)?;
+    visit_zerocheck(&mut s.zerocheck_proof, t)?;
     s.opened_values.visit(t)?;
     s.chip_heights.visit(t)?;
     s.fold_orientation.visit(t)?;
@@ -977,5 +1100,41 @@ mod tests {
         assert_eq!(bincode::serialize(&proof).unwrap(), bytes);
         proof.univariate_polys[0].coefficients[1] += E::ONE;
         assert!(proof.visit(&mut Tape::writer(false, true)).is_err());
+    }
+    #[test]
+    fn derived_zerocheck_restores_the_skip_round() {
+        let e = |x: u32| E::from_u32(x);
+        let skip: Vec<E> = (0..SKIP_POLY_LEN as u32).map(|i| e(i + 2)).collect();
+        let claimed_sum = e(SKIP_SIZE as u32) * skip.iter().step_by(SKIP_SIZE).copied().sum::<E>();
+        let horner = |c: &[E], x: E| c.iter().rev().fold(E::ZERO, |s, &v| s * x + v);
+        let (r0, a1) = (e(5), e(7));
+        let claim = horner(&skip, r0);
+        let (c0, c2, c3, c4) = (e(11), e(13), e(17), e(19));
+        let round = vec![c0, claim - c0.double() - c2 - c3 - c4, c2, c3, c4];
+        let mut proof = PartialSumcheckProof {
+            univariate_polys: vec![
+                zkm_pcs::shard_level::types::UnivariatePolynomial { coefficients: skip },
+                zkm_pcs::shard_level::types::UnivariatePolynomial {
+                    coefficients: round.clone(),
+                },
+            ],
+            claimed_sum,
+            point_and_eval: (vec![a1, r0, r0, r0, r0], horner(&round, a1)),
+        };
+        let bytes = bincode::serialize(&proof).unwrap();
+        let mut tape = Tape::writer(true, true);
+        visit_zerocheck(&mut proof, &mut tape).unwrap();
+        // claim, two coordinates, the skip message without c0, the round without c1
+        assert_eq!(tape.fields.len(), 5 * (1 + 2 + SKIP_POLY_LEN - 1 + 4));
+        tape.decoding = true;
+        tape.zero = false;
+        tape.metadata.clear();
+        visit_zerocheck(&mut proof, &mut tape).unwrap();
+        assert_eq!(bincode::serialize(&proof).unwrap(), bytes);
+        proof.univariate_polys[0].coefficients[0] += E::ONE;
+        assert!(visit_zerocheck(&mut proof, &mut Tape::writer(false, true)).is_err());
+        proof.univariate_polys[0].coefficients[0] -= E::ONE;
+        proof.point_and_eval.0[3] += E::ONE;
+        assert!(visit_zerocheck(&mut proof, &mut Tape::writer(false, true)).is_err());
     }
 }

@@ -43,7 +43,7 @@ library NativeWhirMath {
                     // x=0 must use p-1 rather than an unsigned underflow.
                     let scalar:=addmod(x,sub(p,1),p)
                     let mask:=0xffffffff
-                    term:=or(or(addmod(mul(and(y,mask),scalar),1,p),shl(32,mulmod(and(shr(32,y),mask),scalar,p))),or(shl(64,mulmod(and(shr(64,y),mask),scalar,p)),shl(96,mulmod(shr(96,y),scalar,p))))
+                    term:=or(or(or(addmod(mul(and(y,mask),scalar),1,p),shl(32,mulmod(and(shr(32,y),mask),scalar,p))),or(shl(64,mulmod(and(shr(64,y),mask),scalar,p)),shl(96,mulmod(and(shr(96,y),mask),scalar,p)))),shl(128,mulmod(shr(128,y),scalar,p)))
                 }
                 result=F.mul(result,term);
             }
@@ -58,15 +58,16 @@ library NativeWhirMath {
             assembly("memory-safe") {
                 let mask:=0xffffffff
                 let dst:=add(add(weights,32),mul(row,128))
+                // Lanes 0..2 in one radix-2^80 word, lanes 3..4 in the next.
                 mstore(dst,or(and(a,mask),or(shl(80,and(shr(32,a),mask)),shl(160,and(shr(64,a),mask)))))
-                mstore(add(dst,32),shr(96,a))
+                mstore(add(dst,32),or(and(shr(96,a),mask),shl(80,shr(128,a))))
                 mstore(add(dst,64),or(and(b,mask),or(shl(80,and(shr(32,b),mask)),shl(160,and(shr(64,b),mask)))))
-                mstore(add(dst,96),shr(96,b))
+                mstore(add(dst,96),or(and(shr(96,b),mask),shl(80,shr(128,b))))
             }
         }
     }
 
-    /// LE32 canonical base inputs and canonical E4 weights prepared above.
+    /// LE32 canonical base inputs and canonical E5 weights prepared above.
     /// At most 65534 terms: each lane sum < 65534*p^2 < 2^78, strictly below
     /// the radix 2^80. The highest packed lane therefore remains below 2^238.
     function firstDot(bytes memory source,uint256 offset,uint256[] memory weights) internal pure returns(uint256 result) {
@@ -106,7 +107,7 @@ library NativeWhirMath {
             }
             let mask:=0xffffffffffffffffffff
             let p:=0x7f000001
-            result:=or(or(mod(and(acc,mask),p),shl(32,mod(and(shr(80,acc),mask),p))),or(shl(64,mod(shr(160,acc),p)),shl(96,mod(last,p))))
+            result:=or(or(or(mod(and(acc,mask),p),shl(32,mod(and(shr(80,acc),mask),p))),or(shl(64,mod(shr(160,acc),p)),shl(96,mod(and(last,mask),p)))),shl(128,mod(shr(80,last),p)))
         }
     }
 

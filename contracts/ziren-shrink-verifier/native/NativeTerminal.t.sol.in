@@ -142,7 +142,7 @@ contract NativeTerminalTest {
         }
         bytes memory zero=bytes.concat(packet);
         uint256 start=38+4*vm.parseJsonUint(mutations,".zero_denominator");
-        for(uint256 i;i<16;++i)zero[start+i]=0;
+        for(uint256 i;i<20;++i)zero[start+i]=0;
         rejectBoth(zero,digest);
     }
 

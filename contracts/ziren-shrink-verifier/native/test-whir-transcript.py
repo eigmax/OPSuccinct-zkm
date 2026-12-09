@@ -16,6 +16,7 @@ assert not a.out.resolve().is_relative_to(ROOT.parents[1])
 assert urllib.parse.urlparse(a.rpc).hostname in ('127.0.0.1','localhost')
 a.out.mkdir(exist_ok=True,parents=True);src=a.out/'src';src.mkdir(exist_ok=True)
 original=(ROOT/'src/KeccakTranscript.sol').read_text()
+(src/'KoalaBear.sol').write_text((ROOT/'src/KoalaBear.sol').read_text())
 (src/'KeccakTranscript.sol').write_text(compact_shape_errors(native_transcript(original),'InvalidTranscriptShape'))
 (src/'ReferenceKeccakTranscript.sol').write_text(original.replace('library KeccakTranscript {','library ReferenceKeccakTranscript {'))
 harness='''// SPDX-License-Identifier: MIT
@@ -80,14 +81,13 @@ for fast in (False,True):
         time.sleep(.05)
     assert receipt and int(receipt['status'],16)==1;targets.append(receipt['contractAddress'])
 word=lambda x:x.to_bytes(32,'big');rng=random.Random(398201)
-def field():return sum(rng.randrange(P)<<(32*i) for i in range(4))
+def field():return sum(rng.randrange(P)<<(32*i) for i in range(5))
 def clone(t):
     q=Transcript();q.digest=t.digest;q.buffer=bytearray(t.buffer);q.left=t.left;return q
 def snapshot(t,result=0):return t.digest+word(len(t.buffer))+word(t.left)+word(result)+t.buffer+bytes(128-len(t.buffer))
 def step(t,tag,value):
     if tag in (0,1,2):
-        if tag==1:value&=(1<<128)-1 # The original API ignores upper bits.
-        t.observe(value.to_bytes({0:4,1:16,2:32}[tag],'big' if tag==2 else 'little'));return 0
+        t.observe(value.to_bytes({0:4,1:20,2:32}[tag],'big' if tag==2 else 'little'));return 0
     if tag==3:return t.word()
     if tag==4:return t.extension()
     if tag==5:return t.word()&((1<<value)-1)
@@ -105,7 +105,7 @@ def grind(t,bits):
 def encode(digest,buffer,left,ops):return digest+word(len(buffer))+word(left)+buffer+bytes(128-len(buffer))+b''.join(word(tag)+word(value) for tag,value in ops)
 vectors=[]
 patterns=[[P]*8,[P-1,P,P+1,0xffffffff,0,1,0x80000000,2],[1,2,3,P,0,0,0,P-1],[1,P,2,P,3,P,4,P],[0]*8]
-fixed=[(4,0)]*3+[(3,0),(5,0),(5,32),(6,0),(0,P-1),(1,(P-1)*0x1000000010000000100000001),(2,(1<<256)-1),(4,0)]
+fixed=[(4,0)]*3+[(3,0),(5,0),(5,32),(6,0),(0,P-1),(1,(P-1)*0x100000001000000010000000100000001),(2,(1<<256)-1),(4,0)]
 for pattern in patterns:
     for left in range(9):
         for pending in (0,1,99):
@@ -130,7 +130,7 @@ for start in range(0,len(vectors),16):
     for result in results:assert 'error' not in result and result['result']==expected[result['id']],(start,result)
 bad=[];digest=rng.randbytes(32)
 for pending,left in ((100,0),(101,8),(0,9),(99,100)):bad.append(encode(digest,bytes(pending),left,[]))
-for op in [(0,P),*[(1,P<<(32*i)) for i in range(4)],(5,33),(7,(33<<32)|1)]:bad.append(encode(digest,b'',0,[op]))
+for op in [(0,P),*[(1,P<<(32*i)) for i in range(5)],(1,1<<160),(1,1<<255),(5,33),(7,(33<<32)|1)]:bad.append(encode(digest,b'',0,[op]))
 for ops in ([(8,9),(3,0)],[(8,9),(4,0)],[(9,101),(0,1)]):bad.append(encode(digest,b'',0,ops))
 t=Transcript();t.digest=digest;witness=0
 while True:
@@ -142,14 +142,15 @@ for data in bad:
     for target in targets:
         result=request({'jsonrpc':'2.0','id':1,'method':'eth_call','params':[{'to':target,'data':'0x'+data.hex()},'latest']})
         assert 'error' in result and result['error'].get('data') not in (None,'0x'),result
-extensions=[0,1,(P-1)*0x1000000010000000100000001]
-extensions += [x<<(32*i) for i in range(4) for x in (P-1,P,P+1,0x7fffffff,0x80000000,0xffffffff)]
-extensions += [rng.getrandbits(128) for _ in range(2048)]
+extensions=[0,1,(P-1)*0x100000001000000010000000100000001]
+extensions += [x<<(32*i) for i in range(5) for x in (P-1,P,P+1,0x7fffffff,0x80000000,0xffffffff)]
+extensions += [rng.getrandbits(160) for _ in range(2048)]
 extensions += [field() for _ in range(2048)]
 for start in range(0,len(extensions),64):
     requests=[];expected={}
     for i,low in enumerate(extensions[start:start+64]):
-        value=low|(rng.getrandbits(128)<<128);valid=all((low>>(32*j))&0xffffffff<P for j in range(4))
+        # Every other case also sets bits above the fifth lane, which must reject.
+        value=low|((rng.getrandbits(96) if i%2 else 0)<<160);valid=value>>160==0 and all((low>>(32*j))&0xffffffff<P for j in range(5))
         t=Transcript();t.digest=digest;t.left=0;out=snapshot(t)
         if valid:out+=snapshot(t,step(t,1,value))
         data='0x'+encode(digest,b'',0,[(1,value)]).hex()

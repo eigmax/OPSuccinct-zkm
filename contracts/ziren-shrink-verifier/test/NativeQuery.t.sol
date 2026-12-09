@@ -7,7 +7,7 @@ contract NativeQueryTest {
     Q evaluator=new Q();
     function field(bytes32 seed,uint256 i) private pure returns(uint256 value){
         uint256 raw=uint256(keccak256(abi.encode(seed,i)));
-        for(uint256 j;j<4;++j)value|=(uint256(uint32(raw>>(32*j)))%F.P)<<(32*j);
+        for(uint256 j;j<5;++j)value|=(uint256(uint32(raw>>(32*j)))%F.P)<<(32*j);
     }
     function put(bytes memory data,uint256 at,uint256 value,uint256 width) private pure {
         for(uint256 j;j<width;++j)data[at+j]=bytes1(uint8(value>>(8*j)));
@@ -40,24 +40,24 @@ contract NativeQueryTest {
         uint256 log=uint256(size)%6;uint256 width=1<<log;uint256 queries=1+uint256(count)%5;
         uint256[] memory point=new uint256[](log);uint256[] memory expected=new uint256[](queries);
         for(uint256 j;j<log;++j)point[j]=field(seed,1000+j);
-        bytes memory packed=new bytes(16*width*queries);
+        bytes memory packed=new bytes(20*width*queries);
         for(uint256 q;q<queries;++q){
             uint256[] memory row=new uint256[](width);
-            for(uint256 i;i<width;++i){row[i]=field(seed,q*width+i);put(packed,16*(q*width+i),row[i],16);}
+            for(uint256 i;i<width;++i){row[i]=field(seed,q*width+i);put(packed,20*(q*width+i),row[i],20);}
             expected[q]=F.mle(row,point);
         }
         uint256[] memory actual=evaluator.foldRows(packed,point);
         require(keccak256(abi.encode(actual))==keccak256(abi.encode(expected)),"extension fold mismatch");
     }
     function testExtensionMaximumAndBooleanCoordinates() public view {
-        uint256 maximum=(F.P-1)*0x1000000010000000100000001;
+        uint256 maximum=(F.P-1)*0x100000001000000010000000100000001;
         uint256[7] memory dimensions=[uint256(0),1,3,4,5,6,8];
         for(uint256 d;d<dimensions.length;++d){
             uint256 log=dimensions[d];uint256 width=1<<log;
-            bytes memory packed=new bytes(32*width);
+            bytes memory packed=new bytes(40*width);
             for(uint256 i;i<width;++i){
-                put(packed,16*i,maximum,16);
-                put(packed,16*(width+i),i&1==0?0:maximum,16);
+                put(packed,20*i,maximum,20);
+                put(packed,20*(width+i),i&1==0?0:maximum,20);
             }
             for(uint256 edge;edge<4;++edge){
                 uint256[] memory point=new uint256[](log);
@@ -70,7 +70,7 @@ contract NativeQueryTest {
     }
     function testInitialMaximumAndEmptyQueries() public view {
         uint256[][] memory powers=new uint256[][](2);powers[0]=new uint256[](24);powers[1]=new uint256[](56);
-        uint256 maximum=(F.P-1)*0x1000000010000000100000001;uint256 expected;
+        uint256 maximum=(F.P-1)*0x100000001000000010000000100000001;uint256 expected;
         for(uint256 r;r<2;++r)for(uint256 i;i<powers[r].length;++i){powers[r][i]=maximum;expected=F.add(expected,F.scale(maximum,F.P-1));}
         bytes memory packed=new bytes(2*80*8);
         for(uint256 i;i<320;++i)put(packed,4*i,F.P-1,4);
@@ -82,7 +82,7 @@ contract NativeQueryTest {
     function testInitialEmptyRootsAndZeroOrUnitChallenges() public view {
         uint256[][] memory powers=new uint256[][](3);
         powers[0]=new uint256[](0);powers[1]=new uint256[](1);powers[2]=new uint256[](0);
-        powers[1][0]=(F.P-1)*0x1000000010000000100000001;
+        powers[1][0]=(F.P-1)*0x100000001000000010000000100000001;
         bytes memory packed=new bytes(8);put(packed,0,5,4);put(packed,4,7,4);
         for(uint256 point;point<=1;++point){
             uint256[] memory actual=evaluator.foldInitial(packed,powers,point);
@@ -97,13 +97,20 @@ contract NativeQueryTest {
         rejected(abi.encodeCall(evaluator.foldInitial,(new bytes(7),powers,1)));
         rejected(abi.encodeCall(evaluator.foldInitial,(new bytes(8),new uint256[][](0),1)));
         rejected(abi.encodeCall(evaluator.foldInitial,(new bytes(8),powers,F.P)));
-        powers[0][0]=1<<128;rejected(abi.encodeCall(evaluator.foldInitial,(new bytes(8),powers,1)));powers[0][0]=1;
-        bytes memory invalid=new bytes(16);put(invalid,0,F.P,4);
+        powers[0][0]=1<<160;rejected(abi.encodeCall(evaluator.foldInitial,(new bytes(8),powers,1)));
+        powers[0][0]=F.P<<128;rejected(abi.encodeCall(evaluator.foldInitial,(new bytes(8),powers,1)));powers[0][0]=1;
+        rejected(abi.encodeCall(evaluator.foldInitial,(new bytes(8),powers,F.P<<128)));
+        bytes memory invalid=new bytes(40);put(invalid,0,F.P,4);
         rejected(abi.encodeCall(evaluator.foldInitial,(invalid,powers,1)));
+        rejected(abi.encodeCall(evaluator.foldRows,(invalid,new uint256[](0))));
+        // Only the fifth lane of the first element is out of range.
+        invalid=new bytes(40);put(invalid,16,F.P,4);
         rejected(abi.encodeCall(evaluator.foldRows,(invalid,new uint256[](0))));
         rejected(abi.encodeCall(evaluator.foldRows,(new bytes(15),new uint256[](0))));
         rejected(abi.encodeCall(evaluator.foldRows,(new bytes(0),new uint256[](25))));
         uint256[] memory point=new uint256[](1);point[0]=F.P;
-        rejected(abi.encodeCall(evaluator.foldRows,(new bytes(32),point)));
+        rejected(abi.encodeCall(evaluator.foldRows,(new bytes(40),point)));
+        point[0]=F.P<<128;rejected(abi.encodeCall(evaluator.foldRows,(new bytes(40),point)));
+        point[0]=1;require(evaluator.foldRows(new bytes(40),point).length==1,"honest row shape");
     }
 }

@@ -45,7 +45,7 @@ return(response,add(mul(count,32),288))
     assert receipt and int(receipt['status'],16)==1
     addresses.append(receipt['contractAddress'])
 rng=random.Random(192847);word=lambda x:x.to_bytes(32,'big')
-patterns=[[P]*8,[P-1,P,P+1,0xffffffff,0,1,0x80000000,2],[1,2,3,P,0,0,0,P-1],[1,P,2,P,3,P,4,P],[0]*8]
+patterns=[[P]*8,[P-1]*8,[P-1,P,P+1,0xffffffff,0,1,0x80000000,2],[1,2,3,P,0,0,0,P-1],[1,P,2,P,3,P,4,P],[0]*8]
 cases=[(b''.join(x.to_bytes(4,'little') for x in pattern),left,pending,count)
        for pattern in patterns for left in range(9) for pending in (0,1,99) for count in (1,2,8)]
 cases += [(rng.randbytes(32),rng.randrange(9),rng.randrange(100),rng.randrange(17)) for _ in range(128)]
@@ -58,7 +58,9 @@ for digest,left,pending,count in cases:
         results.append(bytes.fromhex(rpc('eth_call',[{'to':target,'data':data,'gas':hex(10000000)},'latest'])[2:]))
     assert results[0]==results[1],(left,pending,count,'original EVM divergence')
     result=results[1];assert len(result)==count*32+288
-    assert [int.from_bytes(result[i*32:i*32+32],'big') for i in range(count)]==expected
+    # Kernels hold a sampled extension with lane i at bit 51*i.
+    wide=lambda value:sum(((value>>(32*i))&0xffffffff)<<(51*i) for i in range(5))
+    assert [int.from_bytes(result[i*32:i*32+32],'big') for i in range(count)]==[wide(value) for value in expected]
     tail=result[count*32:]
     assert tail[:32]==reference.digest and int.from_bytes(tail[32:64],'big')==len(reference.buffer)
     assert int.from_bytes(tail[64:96],'big')==reference.left

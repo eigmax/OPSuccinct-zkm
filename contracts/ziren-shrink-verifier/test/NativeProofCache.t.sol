@@ -5,10 +5,11 @@ import {NativeProofCache as C} from "../src/NativeProofCache.sol";
 contract NativeProofCacheTest {
     function fixture(bytes32 seed,uint256 firstCount,uint256 secondCount,uint256 offset)
         private pure returns(bytes memory context,uint256 fields,uint256 original,bytes memory ranges,uint256[] memory values) {
-        fields=4*(firstCount+secondCount)+3;
+        fields=5*(firstCount+secondCount)+4;
         uint256 packetLength=38+4*fields+64;
         original=offset+packetLength;
-        context=new bytes(original+16*(firstCount+secondCount)+16);
+        // One 32-byte wide word per cached operand.
+        context=new bytes(original+32*(firstCount+secondCount));
         for(uint256 i;i<offset;++i)context[i]=0xa7;
         assembly("memory-safe"){mstore(add(context,offset),packetLength)}
         values=new uint256[](fields);
@@ -17,7 +18,7 @@ contract NativeProofCacheTest {
             values[i]=value;
             for(uint256 j;j<4;++j)context[offset+38+4*i+j]=bytes1(uint8(value>>(8*j)));
         }
-        ranges=abi.encodePacked(uint32(0),uint16(firstCount),uint32(4*firstCount+1),uint16(secondCount));
+        ranges=abi.encodePacked(uint32(0),uint16(firstCount),uint32(5*firstCount+1),uint16(secondCount));
     }
     function run(bytes memory context,uint256 offset,uint256 fields,bytes memory ranges) external pure returns(bytes memory){
         C.populate(context,offset,fields,ranges);return context;
@@ -31,12 +32,13 @@ contract NativeProofCacheTest {
         assembly("memory-safe"){afterHash:=keccak256(add(context,32),original)}
         require(beforeHash==afterHash,"proof or prefix overwritten");
         for(uint256 i;i<n0+n1;++i){
-            uint256 first=i<n0?4*i:4*i+1;uint256 expected;uint256 actual;
-            for(uint256 j;j<4;++j)expected|=values[first+j]<<(32*j);
-            assembly("memory-safe"){actual:=shr(128,mload(add(add(context,32),add(original,mul(i,16)))))}
+            uint256 first=i<n0?5*i:5*i+1;uint256 expected;uint256 actual;
+            // Lane j of the element sits at bit 51*j.
+            for(uint256 j;j<5;++j)expected|=values[first+j]<<(51*j);
+            assembly("memory-safe"){actual:=mload(add(add(context,32),add(original,mul(i,32))))}
             require(actual==expected,"cached extension mismatch");
         }
-        for(uint256 i=original+16*(n0+n1);i<context.length;++i)require(context[i]==0,"cache guard changed");
+        require(context.length==original+32*(n0+n1),"cache extent");
     }
     function reject(bytes memory context,uint256 offset,uint256 fields,bytes memory ranges) private view {
         (bool ok,bytes memory error)=address(this).staticcall(abi.encodeCall(this.run,(context,offset,fields,ranges)));
@@ -48,7 +50,7 @@ contract NativeProofCacheTest {
         reject(context,context.length+1,fields,ranges);
         reject(context,96,fields,bytes.concat(ranges,hex"01"));
         reject(context,96,fields,abi.encodePacked(uint32(0),uint16(0)));
-        reject(context,96,fields,abi.encodePacked(uint32(fields-3),uint16(1)));
+        reject(context,96,fields,abi.encodePacked(uint32(fields-4),uint16(1)));
         reject(context,96,fields+100,ranges);
         reject(context,96,fields,abi.encodePacked(uint32(0),uint16(6)));
         reject(context,96,fields,abi.encodePacked(uint32(0),uint16(1)));

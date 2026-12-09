@@ -40,17 +40,17 @@ class NativeCompilerTests(unittest.TestCase):
         for fields in (0,1,7,8,9,31,64,32768):
             for minimum in (1,4,8,16):
                 values=[bytes(4) if i%29<23 else rng.randbytes(4) for i in range(fields)]
-                raw=b'ZKET\x01\x00'+rng.randbytes(32)+b''.join(values)+b'\xff'*32+b'\xff'*32
+                raw=b'ZKET\x02\x00'+rng.randbytes(32)+b''.join(values)+b'\xff'*32+b'\xff'*32
                 packed=encode_zero_runs(raw,fields,2,minimum)
                 self.assertEqual(decode(packed,fields,2),raw)
                 for bad in (packed[:-1],packed+b'\0'):
                     with self.assertRaises(ValueError):decode(bad,fields,2)
-        raw=b'ZKET\x01\x00'+bytes(32)+bytes(4*8)
+        raw=b'ZKET\x02\x00'+bytes(32)+bytes(4*8)
         good=encode_zero_runs(raw,8,0)
         for cmd in (0,9,0x8000,0x8008):
             with self.assertRaises(ValueError):decode(good[:38]+cmd.to_bytes(2,'big'),8,0)
         for value in (bytes(4),b'\xff'*4):
-            raw=b'ZKET\x01\x00'+bytes(32)+value*65536
+            raw=b'ZKET\x02\x00'+bytes(32)+value*65536
             self.assertEqual(decode(encode_zero_runs(raw,65536,0),65536,0),raw)
 
     def test_zero_run_entry_checks_expanded_fields_before_cache(self):
@@ -66,41 +66,70 @@ class NativeCompilerTests(unittest.TestCase):
 
     def test_identity_branch_intervals_select_complete_kernels_only(self):
         c=copy.copy(self.compiler);c.ops=[[6,0,1,2],[6,3,0,2]];c.pcs=[0,1]
-        c.tower_mulmod=True;c.branchless_products=True
+        c.check_arithmetic_types();c.branchless_products=True
         baseline=c.kernel(0,2,'IdentityPolicy')
         c.identity_branch_spans=[[1,2]]
         self.assertEqual(c.kernel(0,2,'IdentityPolicy'),baseline)
         c.identity_branch_spans=[[0,2]]
         selected=c.kernel(0,2,'IdentityPolicy')
-        self.assertIn('if or(lt(packedLeft,2),lt(packedRight,2))',selected)
-        self.assertNotIn('if or(lt(packedLeft,2),lt(packedRight,2))',baseline)
+        self.assertIn('if or(lt(lhs,2),lt(rhs,2))',selected)
+        self.assertNotIn('if or(lt(lhs,2),lt(rhs,2))',baseline)
         c.lazy_linear_products=True
-        with self.assertRaisesRegex(AssertionError,'complete tower formula'):
+        with self.assertRaisesRegex(AssertionError,'complete product formula'):
             c.kernel(0,2,'InvalidIdentityDeferral')
 
-    def test_native_closing_reuses_original_cores_and_pins_child(self):
+    def test_native_closing_driver_copies_tested_arithmetic_and_pins_child(self):
         original=m.monomial_yul_core(m.isolate_monomial_closing((HERE.parent/'src/NativeClosingEvaluator.sol').read_text()),4)
         generated=m.native_closing_source(original)
-        mono=m.block(original,'function monomialPrepared(')
-        self.assertEqual(m.block(generated,'function factorCore('),m.block(mono,'function factorCore(').replace('calldataload(','mload('))
-        horner=m.block(mono,'function hornerCore(').replace('calldataload(','mload(')
-        self.assertEqual(m.block(generated,'function hornerCore('),m.unroll_closing_horner(horner))
+        names=('spread','compress','widePlus','wideMinus','wideTimes','wideScale')
+        field=(HERE.parent/'src/NativeFieldArithmetic.sol').read_text()
+        for name in names:
+            expected=m.block(field,'function '+name+'(')
+            for old in names:expected=re.sub(r'\b'+old+r'\b','driver'+old[0].upper()+old[1:],expected)
+            self.assertEqual(m.block(generated,'function driver'+name[0].upper()+name[1:]+'('),expected)
+        # Every ABI, canonicality and shape guard of the checked evaluator.
+        for guard in ('if gt(nativeRLength,24){driverFail()}','valid:=iszero(or(shr(160,a),flags))',
+                      'if iszero(driverCanonical(value)){driverFail()}','if iszero(driverCanonical(calldataload(at))){driverFail()}',
+                      'if iszero(lt(x,0x7f000001)){driverFail()}','or(shr(224,header),and(shr(169,header),0x7fffff))',
+                      'if iszero(eq(calldatasize(),add(nativeRequestsStart,mul(nativeRequestsLength,32)))){driverFail()}'):
+            self.assertIn(guard,generated)
+        self.assertEqual(generated.count('driverCanonical('),5)
+        self.assertLess(4*(m.P-1)**2+(m.P-1),1<<64)
+        self.assertLess(4*m.P**2,1<<64)
         wrapper=m.native_closing_wrapper(original,{'runtime':'6000','bytecode':'6001'})
         self.assertEqual(wrapper.count('0x'+m.kh(bytes.fromhex('6000')).hex()),2)
         self.assertIn('target.codehash==',m.block(wrapper,'function evaluate('))
         self.assertIn('iszero(eq(returndatasize(),32))',wrapper)
         self.assertNotIn('immutable',wrapper)
 
-    def test_vector_cache_retains_exact_scalar_and_odd_tails(self):
-        c=copy.copy(self.compiler);c.prepare_proof_cache()
-        source=m.proof_cache_module_source(c);vector=m.vectorize_proof_cache(source)
-        self.assertIn('pop(memoryguard(',vector)
-        self.assertIn('and(count,not(15))',vector)
-        self.assertIn('dst:=add(dst,256) src:=add(src,256)',vector)
-        for marker in ('for {} lt(dst,pairEnd)','if and(count,1)'):
-            self.assertEqual(m.block(source,marker),m.block(vector,marker))
-        self.assertEqual(m.block(source,'function reversePair('),m.block(vector,'function reversePair('))
-        self.assertIn('return(0,'+str(16*len(c.proof_cache_indices)+16)+')',vector)
+    def test_wide_query_folds_change_only_the_row_fold(self):
+        source=(HERE.parent/'src/NativeQueryEvaluator.sol').read_text()
+        result=m.wide_query_evaluator(source)
+        self.assertEqual(m.block(source,'function foldInitial('),m.block(result,'function foldInitial('))
+        before=m.block(source,'function foldRows(');after=m.block(result,'function foldRows(')
+        self.assertEqual(source.replace(before,'<rows>'),result.replace(after,'<rows>'))
+        self.assertEqual(before[:before.index('for(uint256 q;q<values.length;++q){')],after[:after.index('uint256[] memory row=new uint256[](width);')])
+        self.assertNotIn('packedExtensions',after)
+        field=(HERE.parent/'src/NativeFieldArithmetic.sol').read_text()
+        for name in ('spread','compress','widePlus','wideTimes'):
+            self.assertIn(m.block(field,'function '+name+'('),after)
+        self.assertIn(m.load_extension_function(),after)
+        # b-a+p is the first factor of each product and stays below 2^32.
+        self.assertLess(2*m.P-1,1<<32)
+
+    def test_wire_loader_matches_the_lane_model_on_every_bit(self):
+        source=m.load_extension_function()
+        masks=[int(x,16) for x in re.findall(r'0x[0-9a-f]+',source)]
+        def load(w):
+            w=((w&masks[0])<<8)+((w>>8)&masks[1])
+            w=((w&masks[2])<<16)+((w>>16)&masks[3])
+            w&=(1<<256)-1
+            return (w>>224)+((w>>141)&masks[4])+((w>>58)&masks[5])+((w<<25)&masks[6])+((w<<108)&masks[7])
+        self.assertEqual(len(masks),8)
+        for w in [0,(1<<256)-1,*[1<<bit for bit in range(256)],*[((1<<256)-1)^(1<<bit) for bit in range(256)]]:
+            raw=w.to_bytes(32,'big')
+            expected=sum(int.from_bytes(raw[4*i:4*i+4],'little')<<(51*i) for i in range(5))
+            self.assertEqual(load(w),expected)
 
     def test_dense_result_layout_rejects_outside_register_region(self):
         for registers in ([-1],[5],[1,1],[2,1],[False]):
@@ -170,49 +199,6 @@ class NativeCompilerTests(unittest.TestCase):
         self.assertLess(4*(m.P-1)**2,1<<64)
         self.assertLess(65536*(m.P-1)**2,1<<78)
 
-    def test_matrix_operand_permutation_has_disjoint_product_slots(self):
-        mask=(1<<32)-1
-        constant=(1<<192)+(1<<96)+1
-        selected=(mask<<64)|(mask<<128)|(mask<<192)
-        # Coefficient i occupies i+3*j after the three-tap multiplication.
-        # All surviving slots are distinct; there is no integer lane carry.
-        slots=[i+3*j for i in range(3) for j in range(3) if i+3*j<8]
-        self.assertEqual(sorted(slots),list(range(8)))
-        samples=[0,(1<<128)-1,*[1<<i for i in range(128)]]
-        samples += [((m.P-1)*0x1000000010000000100000001),0x80000000800000008000000080000000]
-        for a in samples:
-            actual=(a>>96)|((((a&((1<<96)-1))*constant)&((1<<256)-1))&selected)
-            expected=sum(((a>>(32*i))&mask)<<(64*(3-i)) for i in range(4))
-            self.assertEqual(actual,expected)
-
-    def test_tensor_query_preserves_public_input_guards(self):
-        source=(HERE.parent/'src/NativeQueryEvaluator.sol').read_text()
-        stream=m.stream_query_evaluator(m.matrix_query_evaluator(source))
-        tensor=m.tensor_query_evaluator(stream)
-        old=m.block(stream,'function foldRows(')
-        expected=old.replace('uint256[] memory matrices=prepareCoordinates(point);uint256[] memory row=new uint256[](width>>1);','uint256[] memory basis=prepareBasis(point);').replace('foldStream(fields,q*stride,width,matrices,row)','foldBasis(fields,q*stride,width,basis)')
-        self.assertEqual(m.block(tensor,'function foldRows('),expected)
-        self.assertEqual(m.block(tensor,'function foldInitial('),m.block(source,'function foldInitial('))
-        self.assertNotIn('function foldStream(',tensor)
-        self.assertLess(4*(m.P-1)**2,1<<64)
-        self.assertLess((1<<24)*4*(m.P-1)**2,1<<88)
-
-    def test_tensor_direct_decoder_all_wire_bits_and_halfword_isolation(self):
-        # Mathematical LE32 coefficient order, independent of decoder stages.
-        mask=(1<<32)-1
-        def direct(w):
-            even_bytes=int('00ff'*16,16);even_pairs=int('0000ffff'*8,16)
-            w=((w&even_bytes)<<8)|((w>>8)&even_bytes)
-            w=((w&even_pairs)<<16)|((w>>16)&even_pairs)
-            value=w>>128
-            value=((value&(((1<<64)-1)<<64))<<64)|(value&((1<<64)-1))
-            return ((value&((mask<<160)|(mask<<32)))<<32)|(value&((mask<<128)|mask))
-        for w in [0,(1<<256)-1,*[1<<bit for bit in range(256)]]:
-            raw=w.to_bytes(32,'big')
-            coefficients=[int.from_bytes(raw[4*i:4*i+4],'little') for i in range(4)]
-            expected=sum(value<<(64*(3-i)) for i,value in enumerate(coefficients))
-            self.assertEqual(direct(w),expected)
-
     def test_four_step_calldata_horner_changes_only_bounded_polynomial_core(self):
         source=m.isolate_monomial_closing((HERE.parent/'src/NativeClosingEvaluator.sol').read_text())
         two=m.monomial_yul_core(source,2);four=m.monomial_yul_core(source,4)
@@ -220,10 +206,11 @@ class NativeCompilerTests(unittest.TestCase):
         self.assertEqual(two.replace(m.block(two,'function hornerCore('),'<horner>'),four.replace(m.block(four,'function hornerCore('),'<horner>'))
         self.assertLess(4*(m.P-1)**2+(m.P-1),1<<64)
         body=m.block(four,'function hornerCore(')
-        self.assertIn('if mod(coefficientCount,4)',body)
-        self.assertIn('at:=sub(at,64)',body)
+        self.assertIn('if mod(coefficientCount,8)',body)
         self.assertIn('at:=sub(at,128)',body)
-        self.assertIn('case 1 {acc:=calldataload(start)}',body)
+        self.assertIn('at:=sub(at,256)',body)
+        self.assertIn('case 1 {acc:=calldataload(start) top:=calldataload(add(start,32))}',body)
+        self.assertEqual(body.count('top:=mod('),2)
         self.assertEqual(body.count('acc:=or(or(mod(and(product,mask),p)'),2)
 
     def test_isolated_monomial_keeps_original_arithmetic_and_owned_request_shape(self):
@@ -371,7 +358,7 @@ class NativeCompilerTests(unittest.TestCase):
 
     def test_canonical_query_variants_keep_checked_methods_and_every_other_guard(self):
         source=(HERE.parent/'src/NativeQueryEvaluator.sol').read_text()
-        source=m.assembly_initial_query_evaluator(m.stream_query_evaluator(m.matrix_query_evaluator(source)))
+        source=m.assembly_initial_query_evaluator(m.wide_query_evaluator(source))
         transformed=m.canonical_query_evaluator(source)
         for name in ('foldInitial','foldRows'):
             original=m.block(source,'function '+name+'(')
@@ -408,9 +395,9 @@ class NativeCompilerTests(unittest.TestCase):
         transformed=m.assembly_closing_math(source)
         before=m.block(source,'function evaluate(');after=m.block(transformed,'function evaluate(')
         self.assertEqual(source.replace(before,'<paired evaluator>'),transformed.replace(after,'<paired evaluator>'))
-        self.assertIn('require(x<F.P && cache.length==4*(k/2)+1,"closing cache");',after)
+        self.assertIn('require(x<F.P && cache.length==5*(k/2)+1,"closing cache");',after)
         original=m.block(before,'assembly("memory-safe")')
-        body=original[original.index('{')+1:-1].replace('let at:=add(add(cache,32),mul(i,128))','').replace('pair:=','let pair:=',1)
+        body=original[original.index('{')+1:-1].replace('let at:=add(add(cache,32),mul(i,160))','').replace('pair:=','let pair:=',1)
         self.assertIn(body,after)
         self.assertIn('mload(end),addmod(x,0x7f000000,0x7f000001)',after)
 
@@ -487,7 +474,7 @@ class NativeCompilerTests(unittest.TestCase):
             pool=[rng.randbytes(32) for _ in range(7)]
             for repeated in (False,True):
                 values=[pool[i%7] if repeated else rng.randbytes(32) for i in range(count)]
-                raw=b'ZKET\x01\x00'+rng.randbytes(32)+b'\xff'*12+b''.join(values)
+                raw=b'ZKET\x02\x00'+rng.randbytes(32)+b'\xff'*12+b''.join(values)
                 self.assertEqual(decode(encode(raw,3,count),3,count),raw)
 
     def test_tail_metadata_does_not_depend_on_entry_pin(self):
@@ -506,9 +493,9 @@ class NativeCompilerTests(unittest.TestCase):
 
     def test_static_proof_and_constant_bounds(self):
         c=self.compiler;nf=c.meta['field_count'];nh=c.meta['hash_count']
-        for bad in [0x40000000+nf,0x20000000+nf-3,0x10000000+nh,0x80000000+m.P]:
+        for bad in [0x40000000+nf,0x20000000+nf-4,0x10000000+nh,0x80000000+m.P]:
             with self.assertRaises(AssertionError):c.ref(bad)
-        c.ref(0x40000000+nf-1);c.ref(0x20000000+nf-4);c.ref(0x10000000+nh-1)
+        c.ref(0x40000000+nf-1);c.ref(0x20000000+nf-5);c.ref(0x10000000+nh-1)
 
     def test_sparse_access_reads_before_aliased_writes(self):
         c=copy.copy(self.compiler)
@@ -548,12 +535,13 @@ class NativeCompilerTests(unittest.TestCase):
         for name in ('create','observe','observeHash','sample','bits','grind'):
             self.assertEqual(m.block(original,'function '+name+'('),m.block(fast,'function '+name+'('))
         for source in (original,fast):self.assertIn('"canonical transcript extension"',m.block(source,'function observeE('))
-        self.assertEqual(m.block(original,'function observeE(').split('        uint256 value;',1)[1],
-                         m.block(fast,'function observeE(').split('        uint256 value;',1)[1])
+        # The five-lane canonical predicate and byte order are the reference's own.
+        self.assertEqual(m.block(original,'function observeE('),m.block(fast,'function observeE('))
+        self.assertIn('require(F.canonical(e), "canonical transcript extension");',m.block(fast,'function observeE('))
         for source in (original,fast):
             self.assertIn('require(buffered.length < 100 && wordsLeft <= 8, "transcript shape")',source)
         self.assertIn('8 - s.wordsLeft',m.block(fast,'function word('))
-        self.assertEqual(m.block(fast,'function sampleE(').count('sample(s)'),4)
+        self.assertEqual(m.block(fast,'function sampleE(').count('sample(s)'),5)
         self.assertIn('if gt(pending,100)',m.block(fast,'function append('))
         self.assertNotIn('mcopy(add(payload,64)',original)
 
@@ -567,7 +555,7 @@ class NativeCompilerTests(unittest.TestCase):
 
     def test_direct_wire_observations_retain_bounds_and_computed_checks(self):
         c=self.compiler
-        for opcode,tag,count in [(10,0x40000000,4),(11,0x20000000,16)]:
+        for opcode,tag,count in [(10,0x40000000,4),(11,0x20000000,20)]:
             at=next(i for i,op in enumerate(c.ops) if op[0]==opcode and op[2]&0xf0000000==tag)
             value=c.ops[at][2]
             source=c.kernel(at,at+1,'ObserveWire')
@@ -595,20 +583,16 @@ class NativeCompilerTests(unittest.TestCase):
         c.ops=[[15,0,1<<255],[16,0,0],[13,8],[23,9,8,0],[11,0,9]]
         c.check_arithmetic_types()
 
-    def test_native_field_copy_replaces_only_add_and_sub(self):
+    def test_native_field_copy_replaces_only_add_sub_and_mul(self):
         source=(HERE.parent/'src/KoalaBear.sol').read_text()
         transformed=m.native_field_library(source)
-        for name in ('add','sub'):
+        field=(HERE.parent/'src/NativeFieldArithmetic.sol').read_text()
+        for name,yul in (('add','plus'),('sub','minus'),('mul','times')):
+            replacement=m.block(transformed,'function '+name+'(')
+            self.assertIn(m.block(field,'function '+yul+'('),replacement)
+            self.assertIn('out := '+yul+'(left, right)',replacement)
             source=source.replace(m.block(source,'function '+name+'('),'<'+name+'>')
-            transformed=transformed.replace(m.block(transformed,'function '+name+'('),'<'+name+'>')
-        self.assertEqual(source,transformed)
-
-    def test_tower_field_copy_preserves_other_reference_operations(self):
-        source=(HERE.parent/'src/KoalaBear.sol').read_text()
-        transformed=m.native_field_library(source,tower_mulmod=True)
-        for name in ('add','sub','mul'):
-            source=source.replace(m.block(source,'function '+name+'('),'<'+name+'>')
-            transformed=transformed.replace(m.block(transformed,'function '+name+'('),'<'+name+'>')
+            transformed=transformed.replace(replacement,'<'+name+'>')
         self.assertEqual(source,transformed)
 
     def test_checked_facts_preserve_order_overwrites_and_rejection(self):
@@ -617,12 +601,12 @@ class NativeCompilerTests(unittest.TestCase):
         c=copy.copy(self.compiler)
         e,f,lit=0x20000000,0x40000000,0x80000000
         original=[
-            [6,0,e,e+4],[8,0,e,lit],[6,1,e,e+4],
-            [8,0,f+4,lit+1],[6,2,e+4,f+4],
-            [8,0,e+8,lit+1],[6,3,e+4,e+8],
-            [4,4,lit+3,lit+2],[8,0,4,f+12],[6,5,4,e+4],
-            [13,4],[6,6,4,e+4],[4,4,lit+1,lit],
-            [6,4,4,e+4],[6,7,4,e+4],[5,9,e+4,e+4],[11,0,e+8],
+            [6,0,e,e+5],[8,0,e,lit],[6,1,e,e+5],
+            [8,0,f+5,lit+1],[6,2,e+5,f+5],
+            [8,0,e+10,lit+1],[6,3,e+5,e+10],
+            [4,4,lit+3,lit+2],[8,0,4,f+15],[6,5,4,e+5],
+            [13,4],[6,6,4,e+5],[4,4,lit+1,lit],
+            [6,4,4,e+5],[6,7,4,e+5],[5,9,e+5,e+5],[11,0,e+10],
         ]
         c.ops=copy.deepcopy(original);c.check_arithmetic_types();c.specialize_assertions()
         self.assertEqual(c.ops[0],original[0])  # no fact before its assertion
@@ -635,35 +619,36 @@ class NativeCompilerTests(unittest.TestCase):
         self.assertEqual(c.constant_preconditions(2)['fields'][0],0)
         self.assertNotIn(4,c.constant_preconditions(11)['registers'])
         rng=random.Random(721731)
-        raw=bytearray(38+4*16)
+        raw=bytearray(38+4*20)
         def put(packet,index,value):packet[38+4*index:42+4*index]=value.to_bytes(4,'little')
         def run(ops,packet):
-            manifest=dict(self.manifest,ops=ops,metadata=dict(self.manifest['metadata'],field_count=16,hash_count=0))
+            manifest=dict(self.manifest,ops=ops,metadata=dict(self.manifest['metadata'],field_count=20,hash_count=0))
             model=Reference(manifest,packet,bytes(32));model.run(0,len(ops));return model
         for _ in range(96):
             packet=bytearray(raw)
-            for index in range(16):put(packet,index,rng.randrange(m.P))
-            for index in range(4):put(packet,index,0)
-            put(packet,4,1)
-            for index in range(8,12):put(packet,index,1 if index==8 else 0)
-            put(packet,12,5)
+            for index in range(20):put(packet,index,rng.randrange(m.P))
+            for index in range(5):put(packet,index,0)
+            put(packet,5,1)
+            for index in range(10,15):put(packet,index,1 if index==10 else 0)
+            put(packet,15,5)
             before,after=run(original,packet),run(c.ops,packet)
             self.assertEqual(before.regs,after.regs)
             self.assertEqual((before.t.digest,before.t.buffer,before.t.left),(after.t.digest,after.t.buffer,after.t.left))
-            for index in (0,4,8,11,12):
+            # Fields 4 and 14 are the fifth lanes of the two bound elements.
+            for index in (0,4,5,10,14,15):
                 bad=bytearray(packet);put(bad,index,(int.from_bytes(bad[38+4*index:42+4*index],'little')+1)%m.P)
                 for ops in (original,c.ops):
                     with self.assertRaisesRegex(ValueError,'assertion'):run(ops,bad)
 
     def test_proof_cache_selects_only_executed_extension_reads(self):
         c=copy.copy(self.compiler);e,lit=0x20000000,0x80000000
-        c.ops=[[11,0,e+24],[4,0,e,lit],[6,1,lit,e+4],[8,0,e+8,e+12]]
+        c.ops=[[11,0,e+30],[4,0,e,lit],[6,1,lit,e+5],[8,0,e+10,e+15]]
         c.prepare_proof_cache()
-        self.assertEqual(c.proof_cache_indices,[0,8,12])
-        self.assertEqual(c.context_bytes,c.packet+c.wire_bytes+3*16+16)
-        self.assertEqual(c.proof_cache_ranges,(0).to_bytes(4,'big')+(1).to_bytes(2,'big')+(8).to_bytes(4,'big')+(2).to_bytes(2,'big'))
-        self.assertIn('reverse128',c.ref(e+24))
-        self.assertEqual(c.ref(e+8),f'shr(128,calldataload({c.packet+c.wire_bytes+16}))')
+        self.assertEqual(c.proof_cache_indices,[0,10,15])
+        self.assertEqual(c.context_bytes,c.packet+c.wire_bytes+3*32)
+        self.assertEqual(c.proof_cache_ranges,(0).to_bytes(4,'big')+(1).to_bytes(2,'big')+(10).to_bytes(4,'big')+(2).to_bytes(2,'big'))
+        self.assertEqual(c.ref(e+30),f'loadE(calldataload({c.packet+38+120}))')
+        self.assertEqual(c.ref(e+10),f'calldataload({c.packet+c.wire_bytes+32})')
 
     def test_dead_arithmetic_preserves_observables_overwrites_and_inverse_guards(self):
         import random
@@ -673,21 +658,21 @@ class NativeCompilerTests(unittest.TestCase):
         for case in range(48):
             ops=[[8,0,e,lit+1],[15,2,0x12345678],[16,4,2],[13,11],[4,11,lit,lit]]
             for j in range(160):
-                dst=rng.choice(pool);a=rng.choice(pool+[e+4,e+8,lit,lit+1,lit+7]);b=rng.choice(pool+[e+4,e+8,lit,lit+1])
+                dst=rng.choice(pool);a=rng.choice(pool+[e+5,e+10,lit,lit+1,lit+7]);b=rng.choice(pool+[e+5,e+10,lit,lit+1])
                 ops.append([rng.choice([4,5,6]),dst,a,b])
                 if j%23==0:ops.append([11,0,rng.choice(pool)])
                 if j%29==0:ops.append([8,0,dst,dst])
-            ops.extend([[6,2,e+4,e+8],[7,2,e+4],[4,2,lit,lit],[13,2]])
+            ops.extend([[6,2,e+5,e+10],[7,2,e+5],[4,2,lit,lit],[13,2]])
             c=copy.copy(self.compiler);c.ops=ops;c.check_arithmetic_types();c.eliminate_dead_arithmetic(terminal)
             reduced=[[4,op[1],op[1],lit] if i in c.dead_ops else op for i,op in enumerate(ops)]
             self.assertTrue(c.dead_ops)
             self.assertNotIn(len(ops)-3,c.dead_ops)  # unused inverse must still reject zero
             self.assertNotIn(len(ops)-1,c.dead_ops)  # unused RNG draw still changes transcript
             self.assertTrue(all(ops[i][0] in (4,5,6,15,16,18,20,21,22,23) for i in c.dead_ops))
-            packet=bytearray(38+16*4)
-            for j in range(16):packet[38+4*j:42+4*j]=rng.randrange(1,m.P).to_bytes(4,'little')
-            packet[38:54]=(1).to_bytes(16,'little')
-            def model(program,data):return Reference(dict(self.manifest,ops=program,metadata=dict(self.manifest['metadata'],field_count=16,hash_count=0)),data,bytes(32))
+            packet=bytearray(38+20*4)
+            for j in range(20):packet[38+4*j:42+4*j]=rng.randrange(1,m.P).to_bytes(4,'little')
+            packet[38:58]=(1).to_bytes(20,'little')
+            def model(program,data):return Reference(dict(self.manifest,ops=program,metadata=dict(self.manifest['metadata'],field_count=20,hash_count=0)),data,bytes(32))
             before,after=model(ops,packet),model(reduced,packet)
             at=0
             for end in (3,17,53,111,len(ops)):
@@ -695,18 +680,18 @@ class NativeCompilerTests(unittest.TestCase):
                 for reg in c.live_registers(end):self.assertEqual(before.regs[reg],after.regs[reg],(case,end,reg))
                 self.assertEqual((before.t.digest,before.t.buffer,before.t.left),(after.t.digest,after.t.buffer,after.t.left))
             for reg in terminal:self.assertEqual(before.regs[reg],after.regs[reg])
-            for index,expected in ((0,'assertion'),(4,'zero inverse')):
+            for index,expected in ((0,'assertion'),(5,'zero inverse')):
                 bad=bytearray(packet)
-                bad[38+4*index:54+4*index]=(2 if index==0 else 0).to_bytes(16,'little')
+                bad[38+4*index:58+4*index]=(2 if index==0 else 0).to_bytes(20,'little')
                 for program in (ops,reduced):
                     with self.assertRaisesRegex(ValueError,expected):model(program,bad).run(0,len(program))
 
     def test_bulk_observations_stop_at_gaps_registers_and_effects(self):
         c=copy.copy(self.compiler);f,e=0x40000000,0x20000000
-        c.ops=[[10,0,f+2],[11,0,e+3],[10,0,f+7],[13,1],[11,0,e+8]]
-        self.assertEqual(c.observation_run(0,5),(3,f'appendProof({c.packet+38+8},24)'))
-        c.ops[2]=[10,0,f+8]
-        self.assertEqual(c.observation_run(0,5),(2,f'appendProof({c.packet+38+8},20)'))
+        c.ops=[[10,0,f+2],[11,0,e+3],[10,0,f+8],[13,1],[11,0,e+9]]
+        self.assertEqual(c.observation_run(0,5),(3,f'appendProof({c.packet+38+8},28)'))
+        c.ops[2]=[10,0,f+9]
+        self.assertEqual(c.observation_run(0,5),(2,f'appendProof({c.packet+38+8},24)'))
         c.ops[1]=[11,0,0]
         self.assertIsNone(c.observation_run(0,5))
 
@@ -765,17 +750,18 @@ class NativeCompilerTests(unittest.TestCase):
         self.assertIn('Wire.validateFields(wire,38,',entry)
 
     def test_branchless_products_use_complete_original_formulas(self):
-        source=m.helpers(0,False,tower_mulmod=True)+m.wide_dot_helpers()+m.matrix_helpers(True)
+        source=m.helpers(0,False)
         result=m.branchless_product_helpers(source)
-        # Only the fast-return branches disappear. Keep reductions, bounds,
+        # Only the fast-return branch disappears. Keep reductions, bounds,
         # inversion rejection, transcript checks and every other helper intact.
-        for name in ('times','wideTimes','matrixTimes'):
-            original=m.block(source,'function '+name+'(')
-            condition='if lt(a,2)' if name=='matrixTimes' else 'if or(lt(packedLeft,2)'
-            expected=original.replace(m.block(original,condition),'',1)
-            self.assertEqual(m.block(result,'function '+name+'('),expected)
-            source=source.replace(original,expected,1)
-        self.assertEqual(source,result)
+        original=m.block(source,'function times(')
+        expected=original.replace(m.block(original,'if or(lt(lhs,2),lt(rhs,2))'),'',1)
+        self.assertEqual(m.block(result,'function times('),expected)
+        self.assertEqual(source.replace(original,expected,1),result)
+        # The remaining body is the tested library product under its kernel name.
+        library=m.block((HERE.parent/'src/NativeFieldArithmetic.sol').read_text(),'function wideTimes(')
+        squeeze=lambda value:re.sub(r'\s+','',value)
+        self.assertEqual(squeeze(expected),squeeze(library.replace('wideTimes','times')))
 
     def test_partial_round_loop_retains_all_authenticated_constants(self):
         data=next(op[-1] for op in self.manifest['ops'] if op[0]==18)
@@ -800,37 +786,6 @@ class NativeCompilerTests(unittest.TestCase):
         self.assertEqual(details['optimizerSteps'],'dhfoD[xarrscLMcCTU]uljmul:fDnTOcmu')
         self.assertNotIn('i',details['optimizerSteps'])
         self.assertEqual(request['settings']['evmVersion'],'prague')
-
-    def test_streamed_query_rows_keep_checks_and_owned_scratch(self):
-        source=m.matrix_query_evaluator((m.ROOT/'src/NativeQueryEvaluator.sol').read_text())
-        result=m.stream_query_evaluator(source)
-        self.assertEqual(m.block(source,'function foldInitial('),m.block(result,'function foldInitial('))
-        before=m.block(source,'function foldRows(');after=m.block(result,'function foldRows(')
-        marker='uint256[] memory matrices=prepareCoordinates(point);'
-        self.assertEqual(before[:before.index('bytes memory packed=fields;')],after[:after.index(marker)])
-        self.assertIn('uint256[] memory row=new uint256[](width>>1)',after)
-        self.assertIn('foldStream(fields,q*stride,width,matrices,row)',after)
-        self.assertNotIn('packedExtensions',after)
-        self.assertEqual(m.block(result,'function prepareCoordinates('),m.block(source,'function prepareCoordinates('))
-        self.assertEqual(m.block(result,'function matrixTimes('),m.block(source,'function matrixTimes('))
-        self.assertEqual(m.block(result,'function reversePair('),m.block((m.ROOT/'src/NativeProofCache.sol').read_text(),'function reversePair('))
-        self.assertIn('case 1 {folded:=shr(128,reversePair(calldataload(source)))}',result)
-        self.assertIn('mstore(dst,plus(a,matrixTimes(minus(b,a),at)))',result)
-
-    def test_query_matrices_are_private_and_preserve_external_checks(self):
-        source=(m.ROOT/'src/NativeQueryEvaluator.sol').read_text()
-        result=m.matrix_query_evaluator(source)
-        self.assertEqual(m.block(source,'function foldInitial('),m.block(result,'function foldInitial('))
-        before=m.block(source,'function foldRows(')
-        after=m.block(result,'function foldRows(')
-        self.assertEqual(before[:before.index('bytes memory packed=fields;')],after[:after.index('bytes memory packed=fields;')])
-        self.assertIn('prepareCoordinates(point)',after)
-        self.assertIn('foldPrepared(F.packedExtensions(packed,q*stride,width),matrices)',after)
-        self.assertIn('new uint256[](5*point.length)',result)
-        self.assertEqual(m.block(result,'function prepareMatrix('),m.block(m.matrix_helpers(True),'function prepareMatrix('))
-        self.assertEqual(m.block(result,'function matrixTimes('),m.block(m.matrix_helpers(True),'function matrixTimes('))
-        for name in ('plus','minus'):
-            self.assertEqual(m.block(result,'function '+name+'('),m.block((m.ROOT/'src/NativeFieldArithmetic.sol').read_text(),'function '+name+'('))
 
     def test_query_offload_retains_authentication_and_only_uses_contiguous_fields(self):
         config=parse(self.compiler.tail)[0]
@@ -889,68 +844,39 @@ class NativeCompilerTests(unittest.TestCase):
         slots[11]=100
         self.assertIsNone(c.arithmetic_loop(0,len(c.ops),slots))
 
-    def test_delayed_dot_reductions_reject_feedback_and_respect_liveness(self):
-        c=copy.copy(self.compiler);c.fused_dot=True
-        c.ops=[op for i in range(6) for op in [[6,1,10+i,0x20000000+4*i],[4,0,0,1]]]
-        slots={value:i for i,value in enumerate([0,1,*range(10,16)])}
-        count,source=c.arithmetic_loop(0,len(c.ops),slots)
-        self.assertEqual(count,6);self.assertIn('wideTimes(',source)
-        self.assertIn('if eq(j,5)',source) # Preserve final temporary version.
-        c.live_masks=[0]*(len(c.ops)+1)
-        self.assertNotIn('if eq(j,5)',c.arithmetic_loop(0,len(c.ops),slots)[1])
-        for aliased in (0,1):
-            c.ops=[op for i in range(6) for op in [[6,1,aliased,0x20000000+4*i],[4,0,0,1]]]
-            source=c.arithmetic_loop(0,len(c.ops),slots)[1]
-            self.assertNotIn('wideTimes(',source)
-            self.assertIn('times(',source)
-        c.ops=[op for i in range(9) for op in [[6,1,8-i,0x20000000+4*i],[4,0,0,1]]]
-        self.assertNotIn('wideTimes(',c.arithmetic_loop(0,len(c.ops),{i:i for i in range(9)})[1])
-
-    def test_matrix_cache_tracks_every_register_overwrite_and_operand_side(self):
-        c=copy.copy(self.compiler);c.matrix_cache=True;c.matrix_min_uses=4
-        before=[[6,100+i,2,10+i] for i in range(4)]
-        after=[[6,104+i,14+i,2] for i in range(4)]
-        for overwrite in ([4,2,3,0x80000000],[13,2],[16,2,0x10000000],[18,2,0,1,'00']):
-            c.ops=before+[overwrite]+after
-            _,_,used=c.register_access(0,len(c.ops));plan,factors=c.matrix_plan(0,len(c.ops),{v:i for i,v in enumerate(used)})
-            self.assertEqual(len(factors),2)
-            self.assertNotEqual(factors[0][0],factors[1][0])
-            self.assertEqual({plan[i][1] for i in range(4)},{0})
-            self.assertEqual({plan[i][1] for i in range(5,9)},{1})
-            self.assertEqual(sum(record[2] for record in plan.values()),2)
-
     def test_lazy_linear_products_normalize_strict_uses_and_exports(self):
         c=copy.copy(self.compiler);c.ops=[[4,0,1,2],[4,3,4,5],[6,6,0,3],[5,7,0,1],[8,0,7,7],[11,0,6],[15,0,(1<<256)-17],[12,0,0]]
-        c.pcs=list(range(len(c.ops)));c.tower_mulmod=True;c.branchless_products=True;c.lazy_linear_products=True
+        c.pcs=list(range(len(c.ops)));c.check_arithmetic_types();c.branchless_products=True;c.lazy_linear_products=True
         _,_,used=c.register_access(0,len(c.ops));slots={v:i for i,v in enumerate(used)}
         source=c.kernel(0,len(c.ops),'LazyBounds')
         raw=lambda r:'mload('+str(256+32*slots[r])+')'
-        self.assertIn('times('+raw(0)+','+raw(3)+')',source)
+        prime='0x7f00000100000fe00000200001fc00000400003f800000800007f000001'
+        self.assertEqual(prime,hex(sum(m.P<<(51*i) for i in range(5))))
+        # At most one unreduced sum enters a product, as its first factor
+        # (lanes below 2^32); the second factor is reduced below p.
+        self.assertIn('times('+raw(0)+',reducePacked('+raw(3)+'))',source)
+        self.assertIn('sub(add(reducePacked('+raw(0)+'),'+prime+'),'+raw(1)+')',source)
         self.assertIn('eqCheck(4,reducePacked('+raw(7)+'),reducePacked('+raw(7)+'))',source)
         self.assertIn('append('+raw(0)+',32)',source) # Full-width hash overwrite clears slack.
-        self.assertIn('function reducePacked(value)->out',source)
         self.assertLess(2*m.P-1+((1<<31)-m.P),1<<32)
-        self.assertLess(64*m.P*m.P*1024,1<<128)
         c.branchless_products=False
         with self.assertRaises(AssertionError):c.kernel(0,len(c.ops),'InvalidLazy')
+        # A sum that is the second factor only is passed first: the product commutes.
+        c.branchless_products=True;c.ops=[[4,0,1,2],[6,3,4,0]];c.pcs=[0,1];c.check_arithmetic_types()
+        _,_,used=c.register_access(0,2);slots={v:i for i,v in enumerate(used)}
+        self.assertIn('times('+raw(0)+','+raw(4)+')',c.kernel(0,2,'LazyOrder'))
 
     def test_lazy_linear_intervals_only_change_fully_selected_kernels(self):
-        c=copy.copy(self.compiler);c.ops=[[4,0,1,2],[6,3,0,2]];c.pcs=[0,1];c.tower_mulmod=True;c.branchless_products=True
+        c=copy.copy(self.compiler);c.ops=[[4,0,1,2],[6,3,0,2]];c.pcs=[0,1];c.check_arithmetic_types();c.branchless_products=True
         baseline=c.kernel(0,2,'SpanCase')
         c.lazy_linear_products=True;c.lazy_linear_spans=[[1,2]]
         self.assertEqual(c.kernel(0,2,'SpanCase'),baseline)
         c.lazy_linear_spans=[[0,2]]
         selected=c.kernel(0,2,'SpanCase')
         self.assertNotEqual(selected,baseline)
-        self.assertIn('function reducePacked(value)->out',selected)
-
-    def test_lazy_matrix_inputs_are_canonicalized_and_loop_feedback_is_bounded(self):
-        c=copy.copy(self.compiler);c.ops=[[4,0,1,2]]+[[4,16+i,i,32+i] for i in range(12)]+[[6,64+i,0,16+i] for i in range(12)]
-        c.pcs=list(range(len(c.ops)));c.tower_mulmod=True;c.branchless_products=True;c.lazy_linear_products=True;c.matrix_cache=True;c.matrix_min_uses=8;c.matrix_left_only=True
-        _,_,used=c.register_access(0,len(c.ops));slots={v:i for i,v in enumerate(used)}
-        source=c.kernel(0,len(c.ops),'LazyMatrix')
-        self.assertIn('prepareMatrix(reducePacked(mload('+str(256+32*slots[0])+'))',source)
-        self.assertIn('matrixTimes(reducePacked(',source)
+        # The deferred sum is normalized before it returns to the root.
+        self.assertIn('reducePacked(mload(',selected)
+        self.assertNotIn('reducePacked(mload(',baseline)
 
     def test_derived_query_variants_keep_checked_methods_and_all_shape_predicates(self):
         source=(HERE.parent/'src/NativeQueryEvaluator.sol').read_text()
@@ -973,23 +899,25 @@ class NativeCompilerTests(unittest.TestCase):
     def test_packed_canonical_changes_only_the_exact_original_predicate(self):
         source=(HERE.parent/'src/KoalaBear.sol').read_text();updated=m.packed_canonical_library(source)
         self.assertEqual(source.replace(m.block(source,'function canonical('),'<canonical>'),updated.replace(m.block(updated,'function canonical('),'<canonical>'))
-        self.assertIn('iszero(or(shr(128,a),flags))',updated)
+        self.assertIn('iszero(or(shr(160,a),flags))',updated)
         with self.assertRaises(AssertionError):m.packed_canonical_library(source.replace('uint32(a) < P','uint32(a) <= P'))
 
-    def test_native_cache_module_uses_exact_reverse_and_approved_field_ranges(self):
+    def test_native_cache_module_uses_checked_loader_and_approved_field_ranges(self):
         c=copy.copy(self.compiler);c.prepare_proof_cache()
         source=m.proof_cache_module_source(c)
-        original=(HERE.parent/'src/NativeProofCache.sol').read_text()
-        self.assertEqual(m.block(source,'function reversePair('),m.block(original,'function reversePair('))
+        self.assertIn(m.load_extension_function(),source)
         self.assertIn('eq(calldatasize(),'+str(4*c.meta['field_count'])+')',source)
-        self.assertIn('return(0,'+str(16*len(c.proof_cache_indices)+16)+')',source)
+        self.assertIn('return(0,'+str(32*len(c.proof_cache_indices))+')',source)
         ranges=c.proof_cache_ranges
         rebuilt=[]
         for at in range(0,len(ranges),6):
             first=int.from_bytes(ranges[at:at+4],'big');count=int.from_bytes(ranges[at+4:at+6],'big')
-            rebuilt.extend(range(first,first+4*count,4))
+            rebuilt.extend(range(first,first+5*count,5))
         self.assertEqual(rebuilt,c.proof_cache_indices)
         c.proof_cache_ranges=(c.meta['field_count']+1).to_bytes(4,'big')+bytes([0,1])
+        with self.assertRaises(AssertionError):m.proof_cache_module_source(c)
+        # The fifth lane of the last operand must still be inside the fields.
+        c.proof_cache_ranges=(c.meta['field_count']-4).to_bytes(4,'big')+bytes([0,1])
         with self.assertRaises(AssertionError):m.proof_cache_module_source(c)
 
     def test_native_cache_entry_owns_staging_and_preserves_full_packet_initialization(self):
@@ -1002,7 +930,7 @@ class NativeCompilerTests(unittest.TestCase):
         self.assertIn('calldatacopy(add(at,'+str(c.packet)+'),wire.offset,wire.length)',result)
         self.assertIn('createdCache.codehash==0x'+m.kh(bytes([0])).hex(),result)
         self.assertIn('proofCacheModule=createdCache;',result)
-        self.assertIn('returndatasize(),'+str(16*len(c.proof_cache_indices)+16),result)
+        self.assertIn('returndatasize(),'+str(32*len(c.proof_cache_indices)),result)
         # Full packet, cache and prefix offsets remain identical to all kernels.
         self.assertIn('add(add(context,32),'+str(c.packet+c.wire_bytes)+')',result)
         self.assertEqual(m.block(source,'function _finish('),m.block(result,'function _finish('))

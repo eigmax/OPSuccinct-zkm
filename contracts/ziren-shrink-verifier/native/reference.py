@@ -8,6 +8,8 @@ from Crypto.Hash import keccak
 
 P=0x7f000001
 MASK=(1<<32)-1
+# Extension elements: five 32-bit lanes, low first, over X^5+X^2-1.
+D=5
 
 
 def kh(data):
@@ -15,7 +17,7 @@ def kh(data):
 
 
 def lanes(value):
-    return [(value>>(32*i))&MASK for i in range(4)]
+    return [(value>>(32*i))&MASK for i in range(D)]
 
 
 def pack(values):
@@ -27,16 +29,18 @@ def sub(a,b):return pack([x-y for x,y in zip(lanes(a),lanes(b))])
 
 
 def mul(a,b):
-    out=[0]*4
+    out=[0]*(2*D-1)
     for i,x in enumerate(lanes(a)):
-        for j,y in enumerate(lanes(b)):
-            out[(i+j)%4]+=x*y*(3 if i+j>=4 else 1)
-    return pack(out)
+        for j,y in enumerate(lanes(b)):out[i+j]+=x*y
+    for k in range(2*D-2,D-1,-1):
+        # X^k = X^(k-5) - X^(k-3)
+        out[k-5]+=out[k];out[k-3]-=out[k]
+    return pack(out[:D])
 
 
 def inverse(a):
     if not a:raise ValueError('zero inverse')
-    exponent=P**4-2
+    exponent=P**D-2
     result=1
     while exponent:
         if exponent&1:result=mul(result,a)
@@ -68,7 +72,7 @@ class Transcript:
             x=self.word()&0x7fffffff
             if x<P:return x
 
-    def extension(self):return pack([self.sample() for _ in range(4)])
+    def extension(self):return pack([self.sample() for _ in range(D)])
 
 
 def poseidon(values,constants):
@@ -106,7 +110,7 @@ class Reference:
         ix=ref&0x0fffffff
         if ref&0x80000000:return ref&0x7fffffff
         if ref&0x40000000:return self.fields[ix]
-        if ref&0x20000000:return pack(self.fields[ix:ix+4])
+        if ref&0x20000000:return pack(self.fields[ix:ix+D])
         if ref&0x10000000:return self.hashes[ix]
         return self.regs[ref]
 
@@ -126,7 +130,7 @@ class Reference:
                 else:v=pack([x*b for x in lanes(a)])
             elif code==7:v=inverse(self.get(args[0]))
             elif code in (10,11,12):
-                value=self.get(args[0]);width={10:4,11:16,12:32}[code]
+                value=self.get(args[0]);width={10:4,11:4*D,12:32}[code]
                 self.t.observe(value.to_bytes(width,'big' if code==12 else 'little'))
             elif code==13:v=self.t.extension()
             elif code==14:

@@ -23,10 +23,12 @@ contract NativeClosingEvaluator is INativeClosingEvaluator {
         uint256[][] memory caches=new uint256[][](r.length+1);uint256 prepared;
         uint256 cursor;
         while(cursor<requests.length){
-            uint256 header=requests[cursor++];uint256 coeff=uint128(header);
-            uint256 vars=uint8(header>>128);bool monomial=(header>>136)&1!=0;
-            uint256 x=uint32(header>>160);
-            if(header>>192!=0 || (header>>137)&0x7fffff!=0 || !F.canonical(coeff)
+            // Header: coefficient in bits 0..159, variable count in 160..167,
+            // monomial flag at 168, base point in 192..223; other bits zero.
+            uint256 header=requests[cursor++];uint256 coeff=uint160(header);
+            uint256 vars=uint8(header>>160);bool monomial=(header>>168)&1!=0;
+            uint256 x=uint32(header>>192);
+            if(header>>224!=0 || (header>>169)&0x7fffff!=0 || !F.canonical(coeff)
                 || vars<finalLog || vars>r.length+finalLog)revert InvalidClosingInput();
             uint256 k=vars-finalLog;uint256 factor;uint256 evaluation;
             if(monomial){

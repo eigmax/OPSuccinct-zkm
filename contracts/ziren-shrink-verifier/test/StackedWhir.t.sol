@@ -53,7 +53,7 @@ contract WhirComponentHarness {
         uint256 n = number(r, 1);
         a = new uint256[][](n);
         for (uint256 i; i < n; ++i) {
-            a[i] = vector(r, 16, 1);
+            a[i] = vector(r, 20, 1);
         }
     }
 
@@ -86,11 +86,11 @@ contract WhirComponentHarness {
         a.wordsLeft = number(r, 1);
         a.roots = hashes(r, 1);
         a.stripes = vector(r, 2, 1);
-        a.point = vector(r, 16, 1);
+        a.point = vector(r, 20, 1);
         n = number(r, 1);
         a.proof.batch = new uint256[][](n);
         for (uint256 i; i < n; ++i) {
-            a.proof.batch[i] = vector(r, 16, 2);
+            a.proof.batch[i] = vector(r, 20, 2);
         }
         a.proof.batchPow = number(r, 4);
         n = number(r, 1);
@@ -101,7 +101,7 @@ contract WhirComponentHarness {
         n = number(r, 1);
         a.proof.roundOod = new uint256[][](n);
         for (uint256 i; i < n; ++i) {
-            a.proof.roundOod[i] = vector(r, 16, 1);
+            a.proof.roundOod[i] = vector(r, 20, 1);
         }
         a.proof.roots = hashes(r, 1);
         n = number(r, 1);
@@ -120,7 +120,7 @@ contract WhirComponentHarness {
                 a.proof.openings[i][j] = leaf;
             }
         }
-        a.proof.finalPoly = vector(r, 16, 2);
+        a.proof.finalPoly = vector(r, 20, 2);
         a.proof.finalPolys = polys(r);
         a.proof.foldPow = vector(r, 4, 1);
         a.proof.finalPow = number(r, 4);
@@ -267,11 +267,18 @@ contract StackedWhirTest {
     }
 
     function testExtensionBasisAndInversion() public pure {
+        // X^5 = 1 - X^2 in the native basis.
         uint256 x = uint256(1) << 32;
-        require(F.mul(F.mul(x, x), F.mul(x, x)) == 3);
-        uint256 a = uint256(13) | (uint256(2) << 32) | (uint256(11) << 64) | (uint256(7) << 96);
-        require(F.mul(a, F.inv(a)) == 1);
-        require(F.sub(F.add(a, x), x) == a);
+        uint256 x2 = F.mul(x, x);
+        require(x2 == uint256(1) << 64 && F.mul(F.mul(x2, x2), x) == F.sub(1, x2));
+        uint256 a = uint256(13) | (uint256(2) << 32) | (uint256(11) << 64) | (uint256(7) << 96) | (uint256(5) << 128);
+        require(F.mul(a, F.inv(a)) == 1 && F.inv(F.inv(a)) == a);
+        require(F.inv(3) == F.basePow(3, F.P - 2) && F.frobenius(F.P - 2) == F.P - 2);
+        require(F.frobenius(F.frobenius(F.frobenius(F.frobenius(F.frobenius(a))))) == a);
+        require(
+            F.sub(F.add(a, x), x) == a && F.canonical(a) && !F.canonical(a | (F.P << 128))
+                && !F.canonical(a | (1 << 160))
+        );
         uint256[] memory v = new uint256[](4);
         for (uint256 i; i < 4; ++i) {
             v[i] = i + 1;

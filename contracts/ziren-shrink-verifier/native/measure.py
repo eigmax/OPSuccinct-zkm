@@ -111,8 +111,9 @@ def main():
         context[reg_bytes+288:reg_bytes+320]=output
         context[prefix:prefix+32]=word(len(packet));context[prefix+32:original_context_bytes]=packet
         for i,index in enumerate(manifest.get('proof_cache_indices') or []):
-            value=int.from_bytes(packet[38+4*index:54+4*index],'little')
-            at=original_context_bytes+16*i;context[at:at+16]=value.to_bytes(16,'big')
+            # One word per operand: lane j of the five LE32 fields at bit 51*j.
+            value=sum(int.from_bytes(packet[38+4*(index+j):42+4*(index+j)],'little')<<(51*j) for j in range(5))
+            at=original_context_bytes+32*i;context[at:at+32]=value.to_bytes(32,'big')
         for address,k in zip(addresses,manifest['kernels']):
             ref.run(k['start'],k['end'])
             result=call(address,context)
@@ -141,7 +142,7 @@ def main():
         _,root_refs,stripes,point_refs,_=parse(approved_compiler.tail)
         def actual_value(value):
             return int.from_bytes(context[32*value:32*value+32],'big') if value<0x10000000 else ref.get(value)
-        assert [actual_value(value) for value in point_refs]==[int(value,16) for value in rust_vector['point']]
+        assert [actual_value(value) for value in point_refs]==[value if isinstance(value,int) else int(value,16) for value in rust_vector['point']]
         assert [actual_value(value) for value in root_refs]==[int(value,16) for value in rust_vector['roots']]
         assert stripes==rust_vector['stripes']
         (a.build/'checkpoint-validation.json').write_text(json.dumps({

@@ -6,7 +6,7 @@ from pathlib import Path
 
 def encode(raw, fields, hashes):
     prefix = 38 + 4 * fields
-    if len(raw) != prefix + 32 * hashes or raw[:6] != b'ZKET\x01\x00' or hashes > 32768:
+    if len(raw) != prefix + 32 * hashes or raw[:6] != b'ZKET\x02\x00' or hashes > 32768:
         raise ValueError('invalid raw packet/profile dimensions')
     commands, literals, lookup = bytearray(), bytearray(), {}
     def flush():
@@ -29,7 +29,7 @@ def encode(raw, fields, hashes):
 
 def decode(encoded, fields, hashes):
     prefix = 38 + 4 * fields
-    if hashes > 32768 or len(encoded) < 38 or encoded[:6] not in (b'ZKET\x01\x02',b'ZKET\x01\x03'):
+    if hashes > 32768 or len(encoded) < 38 or encoded[:6] not in (b'ZKET\x02\x02',b'ZKET\x02\x03'):
         raise ValueError('invalid hash-dictionary packet')
     if encoded[5]==3:
         raw=bytearray(encoded[:5]+b'\x00'+encoded[6:38]);at=38;done=0

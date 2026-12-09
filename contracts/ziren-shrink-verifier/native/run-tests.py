@@ -47,17 +47,20 @@ for group in proof['openings']:
 (a.build/'leaf-field-mutations.json').write_text(json.dumps({'count':len(leaf_fields),'fields':leaf_fields}))
 approved=approved_program['schema']
 shard=approved['proof']['jagged_shard_proof'];bundle=approved['bundle']
-def first_field(extension):return extension['value'][0]['f']
+def lane_field(extension,lane=0):return extension['value'][lane]['f']
+# The leading zerocheck coefficient is derived by the verifier, not sent.
+sent_coefficient=next(x for x in shard['zerocheck_proof']['univariate_polys'][0]['coefficients'] if 'value' in x)
+# Alternate between the first and the fifth lane of the mutated elements.
 mutations=[
-    first_field(shard['zerocheck_proof']['univariate_polys'][0]['coefficients'][0]),
-    first_field(shard['opened_values']['chips'][1]['main']['local'][0]),
-    first_field(shard['opened_values']['chips'][4]['main']['local'][0]),
-    first_field(bundle['reduction']['q_at_z']),
-    first_field(bundle['reduction']['rounds'][0]['evals'][0]),
-    first_field(shard['opened_values']['chips'][0]['quotient'][0][0]),
+    lane_field(sent_coefficient),
+    lane_field(shard['opened_values']['chips'][1]['main']['local'][0],4),
+    lane_field(shard['opened_values']['chips'][4]['main']['local'][0]),
+    lane_field(bundle['reduction']['q_at_z'],4),
+    lane_field(bundle['reduction']['rounds'][0]['evals'][0]),
+    lane_field(shard['opened_values']['chips'][0]['quotient'][0][0],4),
 ]
 denominator=shard['logup_gkr_proof']['circuit_output']['denominator'][0]['value']
-assert [x['f'] for x in denominator]==list(range(denominator[0]['f'],denominator[0]['f']+4))
+assert [x['f'] for x in denominator]==list(range(denominator[0]['f'],denominator[0]['f']+5))
 direct_fields=[next(op[2]&0x0fffffff for op in approved_program['ops'] if op[0]==opcode and op[2]&0xf0000000==tag)
                for opcode,tag in [(10,0x40000000),(11,0x20000000)]]
 fact_fields=[]
@@ -189,7 +192,7 @@ if manifest.get('proof_cache_module'):
         (ok,)=cache.staticcall("");require(!ok,"cache accepted invalid input length");
     }
 '''
-    for before,after in [('CACHE_HASH',manifest['proof_cache_module']['runtime_hash']),('CACHE_CODE_BYTES',str(manifest['proof_cache_module']['runtime_bytes'])),('CACHE_BYTES',str(16*len(compiler.proof_cache_indices)+16)),('FIELD_COUNT',str(compiler.meta['field_count'])),('CACHE_RANGES',compiler.proof_cache_ranges.hex())]:cache_test=cache_test.replace(before,after)
+    for before,after in [('CACHE_HASH',manifest['proof_cache_module']['runtime_hash']),('CACHE_CODE_BYTES',str(manifest['proof_cache_module']['runtime_bytes'])),('CACHE_BYTES',str(32*len(compiler.proof_cache_indices))),('FIELD_COUNT',str(compiler.meta['field_count'])),('CACHE_RANGES',compiler.proof_cache_ranges.hex())]:cache_test=cache_test.replace(before,after)
     end=native_test.rfind('}');native_test=native_test[:end]+cache_test+native_test[end:]
 if manifest.get('zero_run_fields'):
     zero_packet=encode_zero_runs(raw,meta['field_count'],meta['hash_count'])
@@ -244,26 +247,27 @@ import {ReferenceKoalaBear as R} from "../src/ReferenceKoalaBear.sol";
 contract NativeCanonicalTest {
     function testFuzzPackedCanonicalMatchesOriginal(uint256 value,bytes32 seed) public pure {
         require(F.canonical(value)==R.canonical(value),"full word");
-        uint256 low=uint128(value);
+        uint256 low=uint160(value);
         require(F.canonical(low)==R.canonical(low),"arbitrary lanes");
         uint256 valid;
-        for(uint256 i;i<4;++i)valid|=uint256(uint32(uint256(keccak256(abi.encode(seed,i))))%F.P)<<(32*i);
+        for(uint256 i;i<5;++i)valid|=uint256(uint32(uint256(keccak256(abi.encode(seed,i))))%F.P)<<(32*i);
         require(F.canonical(valid) && R.canonical(valid),"canonical vector");
-        for(uint256 i;i<4;++i){
+        for(uint256 i;i<5;++i){
             uint256 bad=(valid&~(uint256(type(uint32).max)<<(32*i)))|(uint256(F.P)<<(32*i));
             require(!F.canonical(bad) && !R.canonical(bad),"single invalid lane");
         }
     }
     function testPackedCanonicalAllLaneBoundaries() public pure {
         uint256[8] memory edges=[uint256(0),1,F.P-1,F.P,F.P+1,0x7fffffff,0x80000000,0xffffffff];
-        for(uint256 lane;lane<4;++lane)for(uint256 i;i<8;++i){
+        for(uint256 lane;lane<5;++lane)for(uint256 i;i<8;++i){
             uint256 a=edges[i]<<(32*lane);
             require(F.canonical(a)==R.canonical(a),"isolated boundary");
-            uint256 allMax=uint256(0xffffffff)|(uint256(0xffffffff)<<32)|(uint256(0xffffffff)<<64)|(uint256(0xffffffff)<<96);
+            uint256 allMax=type(uint160).max;
             a|=allMax&~(uint256(0xffffffff)<<(32*lane));
             require(F.canonical(a)==R.canonical(a),"neighbor carry");
         }
-        require(!F.canonical(uint256(1)<<128) && !F.canonical(uint256(1)<<255),"upper half");
+        require(!F.canonical(uint256(1)<<160) && !F.canonical(uint256(1)<<255),"upper bits");
+        require(F.canonical((F.P-1)*0x100000001000000010000000100000001),"all lanes maximal");
         require(F.canonical(0),"zero");
     }
 }
@@ -271,13 +275,13 @@ contract NativeCanonicalTest {
 if manifest.get('calldata_tail'):
     calldata_test=(root/'NativeCalldata.t.sol.in').read_text()
     if manifest.get('transpose_initial_fold'):
-        calldata_test=calldata_test.replace('uint256[] memory weights=new uint256[](2*n);','uint256[] memory weights=new uint256[](1+4*((n+3)/4));weights[0]=n;')
+        calldata_test=calldata_test.replace('uint256[] memory weights=new uint256[](2*n);','uint256[] memory weights=new uint256[](1+5*((n+3)/4));weights[0]=n;')
         before='''weights[2*i]=uint256(uint32(w))|(uint256(uint32(w>>32))<<80)|(uint256(uint32(w>>64))<<160);
-            weights[2*i+1]=w>>96;'''
-        after='''for(uint256 lane;lane<4;++lane)weights[1+4*(i/4)+lane]|=uint256(uint32(w>>(32*lane)))<<(64*(3-i%4));'''
+            weights[2*i+1]=uint256(uint32(w>>96))|((w>>128)<<80);'''
+        after='''for(uint256 lane;lane<5;++lane)weights[1+5*(i/4)+lane]|=uint256(uint32(w>>(32*lane)))<<(64*(3-i%4));'''
         assert calldata_test.count(before)==1
         calldata_test=calldata_test.replace(before,after,1)
-        calldata_test=calldata_test.replace('uint256[] memory weights=new uint256[](2);','uint256[] memory weights=new uint256[](5);weights[0]=1;',1)
+        calldata_test=calldata_test.replace('uint256[] memory weights=new uint256[](2);','uint256[] memory weights=new uint256[](6);weights[0]=1;',1)
     (tests/'NativeCalldata.t.sol').write_text(calldata_test)
 if manifest.get('assembly_closing'):
     (tests/'NativeMle.t.sol').write_text((root/'NativeMle.t.sol.in').read_text())
@@ -285,18 +289,6 @@ if manifest.get('native_closing_driver'):
     text=(root/'NativeClosingDriver.t.sol.in').read_text()
     assert text.count('DRIVER_HASH')==1
     (tests/'NativeClosingDriver.t.sol').write_text(text.replace('DRIVER_HASH',manifest['native_closing_module']['runtime_hash']))
-if manifest.get('vector_proof_cache'):
-    artifact=json.loads((a.build/'proof-cache-artifact.json').read_text())
-    assert '0x'+kh(bytes.fromhex(artifact['runtime'])).hex()==manifest['proof_cache_module']['runtime_hash']
-    (a.build/'proof-cache-creation.bin').write_bytes(bytes.fromhex(artifact['bytecode']))
-    compiler.prepare_proof_cache()
-    text=(root/'NativeVectorCache.t.sol.in').read_text()
-    for before,after in [('CACHE_HASH',manifest['proof_cache_module']['runtime_hash']),
-                         ('FIELD_COUNT',str(compiler.meta['field_count'])),
-                         ('CACHE_BYTES',str(16*len(compiler.proof_cache_indices)+16)),
-                         ('CACHE_RANGES',compiler.proof_cache_ranges.hex())]:
-        text=text.replace(before,after)
-    (tests/'NativeVectorCache.t.sol').write_text(text)
 # Exercise the unchanged arithmetic, transcript and PCS regression tests against
 # the native build's copies (whose diagnostic shape errors are compacted).
 for original in (root.parent/'test').glob('*.sol'):
@@ -336,7 +328,7 @@ for original in (root.parent/'test').glob('*.sol'):
         rejected(abi.encodeCall(evaluator.foldRowsCanonical,(new bytes(15),new uint256[](0))));
         rejected(abi.encodeCall(evaluator.foldRowsCanonical,(new bytes(0),new uint256[](25))));
         uint256[] memory point=new uint256[](1);point[0]=F.P;
-        rejected(abi.encodeCall(evaluator.foldRowsCanonical,(new bytes(32),point)));
+        rejected(abi.encodeCall(evaluator.foldRowsCanonical,(new bytes(40),point)));
     }
 '''
             if manifest.get('derived_query_inputs'):
@@ -347,7 +339,7 @@ for original in (root.parent/'test').glob('*.sol'):
                 for before,after in [
                     ('evaluator.foldInitialCanonical,(new bytes(8),powers,F.P)','evaluator.foldInitial,(new bytes(8),powers,F.P)'),
                     ('powers[0][0]=F.P;rejected(abi.encodeCall(evaluator.foldInitialCanonical,','powers[0][0]=F.P;rejected(abi.encodeCall(evaluator.foldInitial,'),
-                    ('evaluator.foldRowsCanonical,(new bytes(32),point)','evaluator.foldRows,(new bytes(32),point)')]:
+                    ('evaluator.foldRowsCanonical,(new bytes(40),point)','evaluator.foldRows,(new bytes(40),point)')]:
                     assert canonical_helpers.count(before)==1
                     canonical_helpers=canonical_helpers.replace(before,after,1)
             end=text.rfind('}');text=text[:end]+canonical_helpers+text[end:]
@@ -412,7 +404,7 @@ for original in (root.parent/'test').glob('*.sol'):
         require(actualFactor==expectedFactor && actualPolynomial==F.hornerBase(poly,power),"prepared endpoint mismatch");
     }
     function testPreparedEndpointEdgesAndShapeRejections() public view {
-        uint256[] memory r=new uint256[](24);uint256 maximum=(F.P-1)*0x1000000010000000100000001;
+        uint256[] memory r=new uint256[](24);uint256 maximum=(F.P-1)*0x100000001000000010000000100000001;
         for(uint256 i;i<r.length;++i)r[i]=maximum;
         uint256[5] memory dims=[uint256(0),1,2,15,24];uint256[4] memory lengths=[uint256(1),2,6,32];
         for(uint256 d;d<dims.length;++d)for(uint256 l;l<lengths.length;++l){

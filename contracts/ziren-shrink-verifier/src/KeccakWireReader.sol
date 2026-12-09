@@ -52,7 +52,7 @@ contract KeccakWireReader {
             magic := calldataload(p.offset)
             id := calldataload(add(p.offset, 6))
         }
-        if (magic != 0x5a4b4554 || uint8(p[4]) != 1 || uint8(p[5]) != mode || id != profileId) revert InvalidWire();
+        if (magic != 0x5a4b4554 || uint8(p[4]) != 2 || uint8(p[5]) != mode || id != profileId) revert InvalidWire();
         // Native LE32 canonicality. An unchecked/noncanonical residue must
         // never enter a field operation or change the transcript encoding.
         bool canonical = true;

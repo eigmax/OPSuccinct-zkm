@@ -13,7 +13,7 @@ contract NativeMleTest {
     NativeMleHarness evaluator=new NativeMleHarness();
     function field(bytes32 seed,uint256 i) private pure returns(uint256 value) {
         uint256 raw=uint256(keccak256(abi.encode(seed,i)));
-        for(uint256 lane;lane<4;++lane)value|=((raw>>(lane*32))&0xffffffff)%R.P<<(lane*32);
+        for(uint256 lane;lane<5;++lane)value|=((raw>>(lane*32))&0xffffffff)%R.P<<(lane*32);
     }
     function testFuzzOwnedMleMatchesOriginal(bytes32 seed,uint8 logSize) public pure {
         uint256 log=uint256(logSize)%8;
@@ -26,7 +26,7 @@ contract NativeMleTest {
     }
     function testMleEdgeCoordinatesAndMaximalLanes() public pure {
         uint256[] memory values=new uint256[](64);uint256[] memory point=new uint256[](6);
-        uint256 maximum=(R.P-1)*0x1000000010000000100000001;
+        uint256 maximum=(R.P-1)*0x100000001000000010000000100000001;
         for(uint256 i;i<values.length;++i)values[i]=i%2==0?maximum:0;
         for(uint256 edge;edge<3;++edge){
             for(uint256 i;i<point.length;++i)point[i]=edge==2?maximum:edge;

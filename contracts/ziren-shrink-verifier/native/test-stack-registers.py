@@ -47,7 +47,7 @@ def main():
     raw=(a.fixtures/'raw.bin').read_bytes()
     selected=json.loads((a.build/'native.json').read_text())
     original=g.Compiler(approved,(a.fixtures/'compiled/program.bin').read_bytes())
-    flags=('fast_poseidon','batch_inverse','tower_mulmod','bulk_observe','fast_sample','inplace_tail','calldata_tail','fused_dot','matrix_cache','matrix_min_uses','matrix_left_only','offload_queries','branchless_products','loop_partial_rounds','tracked_partial_sum')
+    flags=('fast_poseidon','batch_inverse','bulk_observe','fast_sample','inplace_tail','calldata_tail','offload_queries','branchless_products','loop_partial_rounds','tracked_partial_sum')
     for key in flags:setattr(original,key,selected.get(key,False))
     rng=random.Random(631429)
     programs=[]
@@ -56,10 +56,11 @@ def main():
     programs.append([op for i in range(12) for op in ([6,65,11-i,27-i],[4,64,64,65])]+[[4,3,64,3]])
     programs.append([op for i in range(8) for op in ([6,65,64,i],[4,64,64,65])]+[[6,64,64,64]])
     ops=[[rng.choice((4,5,6)),rng.randrange(48),rng.randrange(48),rng.randrange(48)] for _ in range(200)]
-    ops+= [[16,64,0],[10,0,64],[11,0,30],[13,82],[6,83,82,3],[8,0,83,83]]
+    # Seeding hashes a raw word: an extension register would be refused.
+    ops+= [[15,85,rng.getrandbits(256)],[16,64,85],[10,0,64],[11,0,30],[13,82],[6,83,82,3],[8,0,83,83]]
     programs.append(ops)
     fields=[int.from_bytes(raw[38+4*i:42+4*i],'little') for i in range(approved['metadata']['field_count'])]
-    nonzero=[i for i in range(0,len(fields)-3,4) if any(fields[i:i+4])][:6]
+    nonzero=[i for i in range(0,len(fields)-4,5) if any(fields[i:i+5])][:6]
     programs.append([[7,64+i,0x20000000+ix] for i,ix in enumerate(nonzero)]+[[6,70,64,65],[11,0,70],[13,71],[6,72,71,70]])
     # Unrestricted 256-bit values must survive promotion and sparse returns;
     # only the root-to-field instruction reduces its eight output words.
@@ -72,6 +73,8 @@ def main():
     successes=failures=0;rows=[]
     for number,ops in enumerate(programs):
         c=copy.copy(original);c.ops=ops;c.pcs=list(range(len(ops)))
+        # Preloaded registers hold extension values: kernels convert them at the boundary.
+        c.check_arithmetic_types('E')
         assert not hasattr(c,'live_masks') and not hasattr(c,'proof_cache_offsets')
         meta=copy.deepcopy(approved);meta['ops']=ops
         targets=[]
@@ -86,9 +89,9 @@ def main():
         _,written,_=c.register_access(0,len(ops));cases=0
         for test in range(68):
             ref=Reference(meta,raw,bytes(32))
-            for i in range(90):ref.regs[i]=pack([test if test<2 else g.P-1 if test==2 else rng.randrange(g.P) for _ in range(4)])
+            for i in range(90):ref.regs[i]=pack([test if test<2 else g.P-1 if test==2 else rng.randrange(g.P) for _ in range(5)])
             if a.lazy_linear_products and test==3:
-                for i in range(90):ref.regs[i]=pack([g.P-1 if (i+j)%2==0 else 0 for j in range(4)])
+                for i in range(90):ref.regs[i]=pack([g.P-1 if (i+j)%2==0 else 0 for j in range(5)])
             context=bytearray(c.packet+c.wire_bytes)
             for i,v in enumerate(ref.regs):context[32*i:32*i+32]=word(v)
             reg_bytes=c.registers*32
@@ -104,16 +107,16 @@ def main():
                 context[32*register:32*register+32]=result[at+32:at+64]
             ref.check(context[:c.prefix],written);cases+=1;successes+=1
         if number==4:
-            at=c.packet+38+4*nonzero[2];context[at:at+16]=bytes(16)
+            at=c.packet+38+4*nonzero[2];context[at:at+20]=bytes(20)
             for address in targets:
                 try:call(address,context)
                 except RuntimeError as error:assert 'revert' in str(error);failures+=1
                 else:raise AssertionError('zero inverse accepted')
         rows.append({'program':number,'instructions':len(ops),'equivalent_evm_python_cases':cases})
     if a.lazy_linear_products:
-        c=copy.copy(original);c.ops=[[5,0,1,1],[7,0,0]];c.pcs=[0,1]
+        c=copy.copy(original);c.ops=[[5,0,1,1],[7,0,0]];c.pcs=[0,1];c.check_arithmetic_types('E')
         context=bytearray(c.packet+c.wire_bytes)
-        context[32:64]=word(pack([g.P-1]*4))
+        context[32:64]=word(pack([g.P-1]*5))
         for enabled,defer in [(False,False),(False,True),(True,True)]:
             c.stack_registers=enabled;c.lazy_linear_products=defer
             name=f'LazyZeroInverse_{int(enabled)}_{int(defer)}';source=c.kernel(0,2,name)

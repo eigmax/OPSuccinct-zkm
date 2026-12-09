@@ -7,6 +7,10 @@ taken from the authenticated program tail; every proof value is read from the
 verifyContext calldata at a fixed offset. The generated contract keeps the
 Solidity tail's ABI, checks and error stages, so the entry pins its runtime
 hash exactly as before.
+
+Extension values computed here use the kernels' wide encoding (lane i at bit
+51*i). Everything exchanged with the query and closing module, and everything
+compared with one of its results, is the packed canonical encoding.
 """
 from Crypto.Hash import keccak
 
@@ -50,11 +54,24 @@ def aot_whir_source(c, helpers_source, transcript_base, cfg, roots, stripes, poi
         if ref & 0x40000000:
             return f'le32(calldataload({fields_at + 4 * index}))'
         if ref & 0x20000000:
-            return f'reverse128(shr(128,calldataload({fields_at + 4 * index})))'
+            return f'loadE(calldataload({fields_at + 4 * index}))'
         if ref & 0x10000000:
             return f'calldataload({hashes_at + 32 * index})'
         assert ref < c.registers
+        # Root registers are packed; only extension values change encoding.
+        if c.field_kind(ref) == 'E':
+            return f'spread(calldataload({base + 32 * ref}))'
         return f'calldataload({base + 32 * ref})'
+
+    def packed(ref):
+        """A field operand in the packed encoding of the module ABI."""
+        c.ref(ref)
+        assert c.field_kind(ref) in ('F', 'E')
+        if ref & 0xf0000000 == 0x20000000:
+            return f'and(reverseWord(calldataload({fields_at + 4 * (ref & 0x0fffffff)})),0xffffffffffffffffffffffffffffffffffffffff)'
+        if ref & 0xf0000000 == 0:
+            return f'calldataload({base + 32 * ref})'
+        return value(ref)
 
     def field_kind(ref):
         return c.field_kind(ref)
@@ -91,7 +108,7 @@ def aot_whir_source(c, helpers_source, transcript_base, cfg, roots, stripes, poi
     scratch = (mem + 31) // 32 * 32
     final_bases = scratch + 32 * max_queries
     poly_at = final_bases + 32 * cfg['finalQueries']
-    request_at = poly_at + 32 * len(p['finalPoly'])
+    request_at = poly_at + 64 * len(p['finalPoly'])  # two words per coefficient
     request_words = 1 + cfg['n']
     folded_words = 0
     for rc in rounds[:-1]:
@@ -128,7 +145,7 @@ def aot_whir_source(c, helpers_source, transcript_base, cfg, roots, stripes, poi
     k = 0
     for row in p['batch']:
         for ref in row:
-            emit(f'claim:=plus(claim,times(lp,{value(ref)})) mstore({lambda_at + 32 * k},lp) lp:=times(lp,lambda)')
+            emit(f'claim:=plus(claim,times(lp,{value(ref)})) mstore({lambda_at + 32 * k},compress(lp)) lp:=times(lp,lambda)')
             k += 1
     emit('}')
     emit('pop(sampleE())')  # the native stacked path discards the initial OOD batch
@@ -225,7 +242,7 @@ def aot_whir_source(c, helpers_source, transcript_base, cfg, roots, stripes, poi
             assert field_kind(p['foldPow'][pow_at]) == 'F'
             emit(f'grind({rc["foldPow"][j]},{value(p["foldPow"][pow_at])})')
             pow_at += 1
-            emit(f'let x:=sampleE() mstore({randomness_at + 32 * folded},x)')
+            emit(f'let x:=sampleE() mstore({randomness_at + 32 * folded},compress(x))')
             emit('claim:=plus(a0,times(x,plus(a1,times(a2,x)))) }')
             folded += 1
         if last:
@@ -237,7 +254,7 @@ def aot_whir_source(c, helpers_source, transcript_base, cfg, roots, stripes, poi
             rr, jj, at, length = ood_layout[ood_index]
             assert (rr, jj, length) == (r, j, rem)
             ood_index += 1
-            emit(f'for {{ let i:=0 }} lt(i,{rem}) {{ i:=add(i,1) }} {{ mstore(add({at},mul(i,32)),sampleE()) }}')
+            emit(f'for {{ let i:=0 }} lt(i,{rem}) {{ i:=add(i,1) }} {{ mstore(add({at},mul(i,32)),compress(sampleE())) }}')
             ref = p['roundOod'][r][j]
             assert field_kind(ref) == 'E'
             emit(f'observeE({value(ref)})')
@@ -257,16 +274,16 @@ def aot_whir_source(c, helpers_source, transcript_base, cfg, roots, stripes, poi
                 leaf_loop(leaves[ri::per_query], stripes[ri], 2, value(roots[ri]), domain_log)
         else:
             assert len(leaves) == rc['queries']
-            leaf_loop(leaves, 1, 4 << rc['fold'], value(p['roots'][r - 1]), domain_log)
+            leaf_loop(leaves, 1, 5 << rc['fold'], value(p['roots'][r - 1]), domain_log)
         fold_point_at = randomness_at + 32 * start
         call_fold(r, rc['queries'], fold_point_at, rc['fold'], r == 0)
         emit('{ let batch:=sampleE() let coeff:=batch')
         for at, ref in round_ood:
-            emit(f'claim:=plus(claim,times(coeff,{value(ref)})) mstore({coeffs_at + 32 * constraint_index},coeff) coeff:=times(coeff,batch)')
+            emit(f'claim:=plus(claim,times(coeff,{value(ref)})) mstore({coeffs_at + 32 * constraint_index},compress(coeff)) coeff:=times(coeff,batch)')
             constraint_index += 1
         emit(f'''for {{ let q:=0 }} lt(q,{rc["queries"]}) {{ q:=add(q,1) }} {{
-            claim:=plus(claim,times(coeff,mload(add({scratch},mul(q,32)))))
-            mstore(add({coeffs_at + 32 * constraint_index},mul(q,32)),coeff) coeff:=times(coeff,batch) }} }}''')
+            claim:=plus(claim,times(coeff,spread(mload(add({scratch},mul(q,32))))))
+            mstore(add({coeffs_at + 32 * constraint_index},mul(q,32)),compress(coeff)) coeff:=times(coeff,batch) }} }}''')
         constraint_index += rc['queries']
         base_index += rc['queries']
         domain_log = rem - rounds[r + 1]['fold'] + rc['rate']
@@ -283,22 +300,25 @@ def aot_whir_source(c, helpers_source, transcript_base, cfg, roots, stripes, poi
     leaves = open_rounds[final_round]
     assert len(leaves) == cfg['finalQueries']
     emit(f'for {{ let q:=0 }} lt(q,{cfg["finalQueries"]}) {{ q:=add(q,1) }} {{ mstore(add({indices_at},mul(q,32)),and(word(),{(1 << domain_log) - 1})) }}')
-    leaf_loop(leaves, 1, 4 << last_fold, value(p['roots'][final_round - 1]), domain_log)
+    leaf_loop(leaves, 1, 5 << last_fold, value(p['roots'][final_round - 1]), domain_log)
     call_domain_powers(domain_log, cfg['finalQueries'], indices_at, final_bases)
     call_fold(final_round, cfg['finalQueries'], randomness_at + 32 * (folded - last_fold), last_fold, False)
     # finalFolded[q] == Horner(finalPoly, finalBases[q]).
     for i, ref in enumerate(final_poly):
-        emit(f'{{ let v:={value(ref)} mstore({poly_at + 32 * i},or(or(and(v,0xffffffff),shl(64,and(shr(32,v),0xffffffff))),or(shl(128,and(shr(64,v),0xffffffff)),shl(192,and(shr(96,v),0xffffffff))))) }}')
+        # Lanes 0..3 at radix 2^64, then the fifth lane in its own word.
+        emit(f'{{ let v:={packed(ref)} mstore({poly_at + 64 * i},or(or(and(v,0xffffffff),shl(64,and(shr(32,v),0xffffffff))),or(shl(128,and(shr(64,v),0xffffffff)),shl(192,and(shr(96,v),0xffffffff))))) mstore({poly_at + 64 * i + 32},shr(128,v)) }}')
     emit(f'''for {{ let q:=0 }} lt(q,{cfg["finalQueries"]}) {{ q:=add(q,1) }} {{
         let x:=mload(add({final_bases},mul(q,32)))
         if iszero(lt(x,{P})) {{ fail({whir_error}) }}
-        let acc:=0
-        for {{ let src:={poly_at + 32 * len(final_poly)} }} gt(src,{poly_at}) {{}} {{
-            src:=sub(src,32)
+        // Every lane of one step is at most (p-1)^2+(p-1) < 2^62.
+        let acc:=0 let top:=0
+        for {{ let src:={poly_at + 64 * len(final_poly)} }} gt(src,{poly_at}) {{}} {{
+            src:=sub(src,64)
             let product:=add(mul(acc,x),mload(src))
             acc:=or(or(mod(and(product,0xffffffffffffffff),{P}),shl(64,mod(and(shr(64,product),0xffffffffffffffff),{P}))),or(shl(128,mod(and(shr(128,product),0xffffffffffffffff),{P})),shl(192,mod(shr(192,product),{P}))))
+            top:=mod(add(mul(top,x),mload(add(src,32))),{P})
         }}
-        let horner:=or(or(and(acc,0xffffffff),shl(32,and(shr(64,acc),0xffffffff))),or(shl(64,and(shr(128,acc),0xffffffff)),shl(96,shr(192,acc))))
+        let horner:=or(or(or(and(acc,0xffffffff),shl(32,and(shr(64,acc),0xffffffff))),or(shl(64,and(shr(128,acc),0xffffffff)),shl(96,shr(192,acc)))),shl(128,top))
         if iszero(eq(mload(add({scratch},mul(q,32))),horner)) {{ mstore(0,shl(224,{whir_error})) mstore(4,4) revert(0,36) }}
     }}''')
 
@@ -313,11 +333,12 @@ def aot_whir_source(c, helpers_source, transcript_base, cfg, roots, stripes, poi
         folded_so_far += rc['fold']
         rem = n - folded_so_far
         words += rc['ood'] * (1 + rem) + rc['queries']
-    emit(f'mstore({request_at},{1 | (n << 128)})')
+    # Header: coefficient | vars<<160 | monomial<<168 | base point<<192.
+    emit(f'mstore({request_at},{1 | (n << 160)})')
     assert len(point) == n
     for i, ref in enumerate(point):
         assert field_kind(ref) == 'E'
-        emit(f'mstore({request_at + 32 * (1 + i)},{value(ref)})')
+        emit(f'mstore({request_at + 32 * (1 + i)},{packed(ref)})')
     cursor = 1 + n
     constraint_index = 0
     base_index = 0
@@ -329,12 +350,12 @@ def aot_whir_source(c, helpers_source, transcript_base, cfg, roots, stripes, poi
         for j in range(rc['ood']):
             _, _, at, length = ood_layout[ood_index]
             ood_index += 1
-            emit(f'mstore({request_at + 32 * cursor},or(mload({coeffs_at + 32 * constraint_index}),{rem << 128}))')
+            emit(f'mstore({request_at + 32 * cursor},or(mload({coeffs_at + 32 * constraint_index}),{rem << 160}))')
             emit(f'mcopy({request_at + 32 * (cursor + 1)},{at},{32 * rem})')
             cursor += 1 + rem
             constraint_index += 1
         emit(f'''for {{ let q:=0 }} lt(q,{rc["queries"]}) {{ q:=add(q,1) }} {{
-            mstore(add({request_at + 32 * cursor},mul(q,32)),or(or(mload(add({coeffs_at + 32 * constraint_index},mul(q,32))),{(rem << 128) | (1 << 136)}),shl(160,mload(add({bases_at + 32 * base_index},mul(q,32))))))
+            mstore(add({request_at + 32 * cursor},mul(q,32)),or(or(mload(add({coeffs_at + 32 * constraint_index},mul(q,32))),{(rem << 160) | (1 << 168)}),shl(192,mload(add({bases_at + 32 * base_index},mul(q,32))))))
         }}''')
         cursor += rc['queries']
         constraint_index += rc['queries']
@@ -351,12 +372,12 @@ def aot_whir_source(c, helpers_source, transcript_base, cfg, roots, stripes, poi
     emit(f'mstore(add(buffer,{head + o_r}),{random_count}) mcopy(add(buffer,{head + o_r + 32}),{randomness_at},{32 * random_count})')
     emit(f'mstore(add(buffer,{head + o_p}),{len(final_poly)})')
     for i, ref in enumerate(final_poly):
-        emit(f'mstore(add(buffer,{head + o_p + 32 + 32 * i}),{value(ref)})')
+        emit(f'mstore(add(buffer,{head + o_p + 32 + 32 * i}),{packed(ref)})')
     emit(f'mstore(add(buffer,{head + o_q}),{words}) mcopy(add(buffer,{head + o_q + 32}),{request_at},{32 * words})')
     size = head + o_q + 32 + 32 * words
     emit(f'''if iszero(staticcall(gas(),closing,buffer,{size},0,32)) {{ returndatacopy(buffer,0,returndatasize()) revert(buffer,returndatasize()) }}
       if iszero(eq(returndatasize(),32)) {{ revert(0,0) }}
-      if iszero(eq(mload(0),claim)) {{ mstore(0,shl(224,{whir_error})) mstore(4,5) revert(0,36) }} }}''')
+      if iszero(eq(mload(0),compress(claim))) {{ mstore(0,shl(224,{whir_error})) mstore(4,5) revert(0,36) }} }}''')
     emit('mstore(0,1) return(0,32)')
 
     def walker(height):

@@ -147,24 +147,83 @@ def specialized_poseidon(data,loop_partial_rounds=False,tracked_partial_sum=Fals
     return '\n'.join(linear+rounds)
 
 
-def helpers(registers, poseidon,poseidon_data=None,tower_mulmod=False,bulk_observe=False,fast_sample=False,loop_partial_rounds=False,tracked_partial_sum=False):
-    arithmetic = (ROOT/'src/VerifierArithmetic.sol').read_text()
-    packed = (ROOT/'src/NativeFieldArithmetic.sol').read_text()
-    functions = '\n'.join(block(packed, 'function '+name+'(') for name in ('plus','minus'))
-    multiplication=block(packed if tower_mulmod else arithmetic,'function times(')
-    if tower_mulmod:
-        # Cheap runtime identities help native witness arithmetic. Keep the
-        # random-heavy WHIR field library on the unconditional tower kernel.
-        marker='function times(packedLeft,packedRight) -> result {\n'
-        assert multiplication.count(marker)==1
-        multiplication=multiplication.replace(marker,marker+'''            // Zero and one are base-field scalars in the packed representation.
-            // This product is exact even when the other operand is full E4.
-            if or(lt(packedLeft,2),lt(packedRight,2)) {result:=mul(packedLeft,packedRight) leave}
-''',1)
-    functions += '\n'+multiplication+'\n'+block(arithmetic,'function scale(')
-    inverse = block((ROOT/'src/KoalaBear.sol').read_text(), 'function inv(')
-    body = block(inverse, 'assembly ("memory-safe")')[len('assembly ("memory-safe") {'):-1]
-    functions += '\nfunction invertE(a) -> r { if iszero(a) { fail(0x'+kh(b'DivisionByZero()')[:4].hex()+') }'+body+'}\n'
+FIELD_DEPENDENCIES={'times':('spread','compress','wideTimes')}
+
+
+def field_functions(*names):
+    """Copy named Yul functions of NativeFieldArithmetic with their callees."""
+    source=(ROOT/'src/NativeFieldArithmetic.sol').read_text()
+    ordered=[]
+    def visit(name):
+        for dependency in FIELD_DEPENDENCIES.get(name,()):visit(dependency)
+        if name not in ordered:ordered.append(name)
+    for name in names:visit(name)
+    for name in ordered:assert source.count('function '+name+'(')==1,name
+    return '\n'.join(block(source,'function '+name+'(') for name in ordered)
+
+
+def reference_body(name):
+    """Assembly body of one single-block KoalaBear reference function."""
+    function=block((ROOT/'src/KoalaBear.sol').read_text(),'function '+name+'(')
+    assert function.count('assembly ("memory-safe")')==1,name
+    return block(function,'assembly ("memory-safe")')[len('assembly ("memory-safe") {'):-1]
+
+
+REVERSE_WORD='''function reverseWord(w) -> v {
+      // Byte-reverse a full word: 20 leading LE32 bytes become the low 160 bits.
+      v := or(shl(8,and(w,0x00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff)),and(shr(8,w),0x00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff))
+      v := or(shl(16,and(v,0x0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff)),and(shr(16,v),0x0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff))
+      v := or(shl(32,and(v,0x00000000ffffffff00000000ffffffff00000000ffffffff00000000ffffffff)),and(shr(32,v),0x00000000ffffffff00000000ffffffff00000000ffffffff00000000ffffffff))
+      v := or(shl(64,and(v,0x0000000000000000ffffffffffffffff0000000000000000ffffffffffffffff)),and(shr(64,v),0x0000000000000000ffffffffffffffff0000000000000000ffffffffffffffff))
+      v := or(shl(128,v),shr(128,v))
+    }
+'''
+
+
+def kernel_field_functions():
+    """Wide (radix 2^51) arithmetic under the kernels' short names.
+
+    Extension values inside a kernel or the generated WHIR tail are wide; a
+    base-field value is the same word in both encodings. spread/compress
+    convert at every boundary with packed canonical data.
+    """
+    text=field_functions('spread','compress','widePlus','wideMinus','wideTimes','wideScale','wideReduce')
+    for old,new in (('widePlus','plus'),('wideMinus','minus'),('wideTimes','times'),('wideScale','scale'),('wideReduce','reducePacked')):
+        assert len(re.findall(r'\bfunction '+old+r'\(',text))==1
+        text=re.sub(r'\b'+old+r'\b',new,text)
+    marker='function times(lhs, rhs) -> res {\n'
+    assert text.count(marker)==1
+    # Zero and one are base-field scalars in either encoding. The shortcut
+    # returns the other operand unchanged, so both must be canonical; the
+    # branchless build removes it and is required wherever operands are lazy.
+    return text.replace(marker,marker+'                if or(lt(lhs,2),lt(rhs,2)) {res:=mul(lhs,rhs) leave}\n',1)
+
+
+def helpers(registers, poseidon,poseidon_data=None,bulk_observe=False,fast_sample=False,loop_partial_rounds=False,tracked_partial_sum=False):
+    division='0x'+kh(b'DivisionByZero()')[:4].hex()
+    functions=kernel_field_functions()
+    # The reference inverse on packed operands: four Frobenius maps, three
+    # products and one base-field inversion of the norm.
+    functions += '\nfunction packedTimes(a,b) -> c {'+reference_body('mul')+'}\n'
+    functions += 'function frobenius(a) -> r {'+reference_body('frobenius')+'}\n'
+    functions += f'''function invertE(wide) -> r {{
+      if iszero(wide) {{ fail({division}) }}
+      let a:=compress(wide)
+      let f:=frobenius(a)
+      f:=packedTimes(f,frobenius(f))
+      f:=packedTimes(f,frobenius(frobenius(f)))
+      let norm:=packedTimes(a,f)
+      // A nonzero canonical element has a nonzero base-field norm.
+      if or(iszero(norm),iszero(lt(norm,{P}))) {{ fail({division}) }}
+      let inverse:=1
+      for {{ let e:={P-2} }} e {{ e:=shr(1,e) }} {{
+        if and(e,1) {{ inverse:=mulmod(inverse,norm,{P}) }}
+        norm:=mulmod(norm,norm,{P})
+      }}
+      r:=scale(spread(f),inverse)
+    }}
+'''
+    functions += REVERSE_WORD+load_extension_function()
     t = 256 + registers*32
     # Identical transcript state layout across every kernel: digest, pending,
     # wordsLeft, 192 bytes of payload (digest prefix + buffered bytes + guard).
@@ -176,14 +235,15 @@ def helpers(registers, poseidon,poseidon_data=None,tower_mulmod=False,bulk_obser
         mstore(4,position) mstore(36,a) mstore(68,b) revert(0,100)
       }}
     }}
+    function eqCheckE(position, a, b) {{
+      // Wide canonical operands, reported in the packed encoding.
+      if iszero(eq(a,b)) {{
+        mstore(0, shl(224, 0x{kh(b'AssertionFailed(uint256,uint256,uint256)')[:4].hex()}))
+        mstore(4,position) mstore(36,compress(a)) mstore(68,compress(b)) revert(0,100)
+      }}
+    }}
     function le32(w) -> x {{
       x := or(or(byte(0,w),shl(8,byte(1,w))),or(shl(16,byte(2,w)),shl(24,byte(3,w))))
-    }}
-    function reverse128(w) -> x {{
-      x := or(shl(8,and(w,0x00ff00ff00ff00ff00ff00ff00ff00ff)),and(shr(8,w),0x00ff00ff00ff00ff00ff00ff00ff00ff))
-      x := or(shl(16,and(x,0x0000ffff0000ffff0000ffff0000ffff)),and(shr(16,x),0x0000ffff0000ffff0000ffff0000ffff))
-      x := or(shl(32,and(x,0x00000000ffffffff00000000ffffffff)),and(shr(32,x),0x00000000ffffffff00000000ffffffff))
-      x := or(shl(64,and(x,0x0000000000000000ffffffffffffffff)),shr(64,x))
     }}
     function fold() {{
       mstore({t+96},mload({t}))
@@ -207,11 +267,12 @@ def helpers(registers, poseidon,poseidon_data=None,tower_mulmod=False,bulk_obser
       let x := or(or(shl(248,and(value,255)),shl(240,and(shr(8,value),255))),or(shl(232,and(shr(16,value),255)),shl(224,and(shr(24,value),255))))
       append(x,4)
     }}
-    function observeE(value) {{
-      for {{ let i := 0 }} lt(i,128) {{ i := add(i,32) }} {{
-        if iszero(lt(and(shr(i,value),0xffffffff),{P})) {{ fail(0x{kh(b'InvalidField()')[:4].hex()}) }}
-      }}
-      append(shl(128,reverse128(value)),16)
+    function observeE(wide) {{
+      // Lanes below 2^32 compress exactly; then each must be below p. With
+      // every sign bit clear, adding 2^31-p cannot carry between lanes.
+      let value := compress(wide)
+      if and(or(value,add(value,0x00ffffff00ffffff00ffffff00ffffff00ffffff)),0x8000000080000000800000008000000080000000) {{ fail(0x{kh(b'InvalidField()')[:4].hex()}) }}
+      append(reverseWord(value),20)
     }}
     function word() -> value {{
       let left := mload({t+64})
@@ -220,11 +281,12 @@ def helpers(registers, poseidon,poseidon_data=None,tower_mulmod=False,bulk_obser
       mstore({t+64},sub(left,1))
     }}
     function sampleE() -> value {{
-      for {{ let i := 0 }} lt(i,128) {{ i := add(i,32) }} {{
+      for {{ let i := 0 }} lt(i,160) {{ i := add(i,32) }} {{
         let x := and(word(),0x7fffffff)
         for {{ }} iszero(lt(x,{P})) {{ }} {{ x := and(word(),0x7fffffff) }}
         value := or(value,shl(i,x))
       }}
+      value := spread(value)
     }}
     function grind(bits,value) {{
       if bits {{ observeF(value) if and(word(),sub(shl(bits,1),1)) {{ fail(0x{kh(b'InvalidGrinding()')[:4].hex()}) }} }}
@@ -232,16 +294,20 @@ def helpers(registers, poseidon,poseidon_data=None,tower_mulmod=False,bulk_obser
     '''
     if fast_sample:
         original=block(functions,'function sampleE(')
+        # A challenge is five accepted words. Take every remaining word of the
+        # current squeeze that is still needed, test them together, and fall
+        # back to one word when any of them must be rejected: the words
+        # consumed and their order equal the scalar loop's exactly.
         replacement=f'''function sampleE() -> value {{
             let written:=0
-            for {{}} lt(written,128) {{}} {{
+            for {{}} lt(written,160) {{}} {{
                 let left:=mload({t+64})
                 if iszero(left) {{fold() left:=8 mstore({t+64},left)}}
-                let take:=div(sub(128,written),32)
+                let take:=div(sub(160,written),32)
                 if gt(take,left) {{take:=left}}
-                let candidates:=and(reverse128(shr(128,shl(mul(sub(8,left),32),mload({t})))),0x7fffffff7fffffff7fffffff7fffffff)
+                let candidates:=and(reverseWord(shl(mul(sub(8,left),32),mload({t}))),0x7fffffff7fffffff7fffffff7fffffff7fffffff)
                 candidates:=and(candidates,sub(shl(mul(take,32),1),1))
-                switch iszero(and(add(candidates,0x00ffffff00ffffff00ffffff00ffffff),0x80000000800000008000000080000000))
+                switch iszero(and(add(candidates,0x00ffffff00ffffff00ffffff00ffffff00ffffff),0x8000000080000000800000008000000080000000))
                 case 1 {{
                     mstore({t+64},sub(left,take))
                     value:=or(value,shl(written,candidates))
@@ -253,6 +319,7 @@ def helpers(registers, poseidon,poseidon_data=None,tower_mulmod=False,bulk_obser
                     if lt(candidate,{P}) {{value:=or(value,shl(written,candidate)) written:=add(written,32)}}
                 }}
             }}
+            value:=spread(value)
         }}'''
         functions=functions.replace(original,replacement,1)
     if bulk_observe:
@@ -279,31 +346,41 @@ def helpers(registers, poseidon,poseidon_data=None,tower_mulmod=False,bulk_obser
     return functions
 
 
-def native_field_library(source,tower_mulmod=False):
-    """Replace selected arithmetic in generated copies; retain the reference."""
-    packed=(ROOT/'src/NativeFieldArithmetic.sol').read_text()
-    for name in (('add','sub','mul') if tower_mulmod else ('add','sub')):
+def native_field_library(source):
+    """Replace add, sub and mul in generated copies; retain the reference.
+
+    The replacements take and return packed canonical elements, as the
+    reference functions do for canonical operands.
+    """
+    for name,yul in (('add','plus'),('sub','minus'),('mul','times')):
         original=block(source,'function '+name+'(')
         assert source.count(original)==1
-        source=source.replace(original,block(packed,'function '+name+'('))
+        replacement='function '+name+'''(uint256 left, uint256 right) internal pure returns (uint256 out) {
+        assembly ("memory-safe") {
+            FUNCTIONS
+            out := YUL(left, right)
+        }
+    }'''.replace('FUNCTIONS',field_functions(yul)).replace('YUL',yul)
+        source=source.replace(original,replacement)
     return source
 
 
 def packed_canonical_library(source):
-    """The original four lane bounds and upper-half bound, checked together.
+    """The original five lane bounds and upper-bits bound, checked together.
 
     With all sign bits clear, adding 2^31-p cannot carry between 32-bit
     lanes. A flagged input sign bit already proves invalidity otherwise.
     """
     original=block(source,'function canonical(')
     expected='''function canonical(uint256 a) internal pure returns (bool) {
-        return a >> 128 == 0 && uint32(a) < P && uint32(a >> 32) < P && uint32(a >> 64) < P && uint32(a >> 96) < P;
+        return a >> 160 == 0 && uint32(a) < P && uint32(a >> 32) < P && uint32(a >> 64) < P && uint32(a >> 96) < P
+            && uint32(a >> 128) < P;
     }'''
     assert original==expected,'original canonical predicate changed'
     replacement='''function canonical(uint256 a) internal pure returns (bool valid) {
         assembly("memory-safe") {
-            let flags:=and(or(a,add(a,0x00ffffff00ffffff00ffffff00ffffff)),0x80000000800000008000000080000000)
-            valid:=iszero(or(shr(128,a),flags))
+            let flags:=and(or(a,add(a,0x00ffffff00ffffff00ffffff00ffffff00ffffff)),0x8000000080000000800000008000000080000000)
+            valid:=iszero(or(shr(160,a),flags))
         }
     }'''
     return source.replace(original,replacement,1)
@@ -312,8 +389,7 @@ def packed_canonical_library(source):
 def assembly_mle_library(source):
     """Retain the original shape predicate and copy; fold owned row in place."""
     original=block(source,'function mle(')
-    arithmetic=(ROOT/'src/NativeFieldArithmetic.sol').read_text()
-    helpers='\n'.join(block(arithmetic,'function '+name+'(') for name in ('plus','minus','times'))
+    helpers=field_functions('plus','minus','times')
     replacement='''function mle(uint256[] memory values,uint256[] memory point) internal pure returns(uint256 folded) {
         require(values.length == 1 << point.length, "MLE shape");
         uint256[] memory row=new uint256[](values.length);
@@ -341,21 +417,21 @@ def assembly_mle_library(source):
 def assembly_closing_math(source):
     """Same paired factors, canonical guard, cache shape and exponent schedule."""
     original=block(source,'function evaluate(')
-    arithmetic=(ROOT/'src/NativeFieldArithmetic.sol').read_text()
-    helpers='\n'.join(block(arithmetic,'function '+name+'(') for name in ('plus','times'))
+    helpers=field_functions('plus','times')
     helpers+='\n'+block((ROOT/'src/VerifierArithmetic.sol').read_text(),'function scale(')
     pair_body=block(original,'assembly("memory-safe")')
     pair_body=pair_body[pair_body.index('{')+1:-1]
-    pair_body=pair_body.replace('let at:=add(add(cache,32),mul(i,128))','')
+    assert pair_body.count('let at:=add(add(cache,32),mul(i,160))')==1 and pair_body.count('pair:=')==1
+    pair_body=pair_body.replace('let at:=add(add(cache,32),mul(i,160))','')
     pair_body=pair_body.replace('pair:=','let pair:=',1)
     replacement='''function evaluate(uint256[] memory cache,uint256 k,uint256 x) internal pure returns(uint256 factor,uint256 finalX) {
-        require(x<F.P && cache.length==4*(k/2)+1,"closing cache");
+        require(x<F.P && cache.length==5*(k/2)+1,"closing cache");
         assembly("memory-safe") {
             ARITHMETIC
             factor:=1
             let start:=add(cache,32)
-            let end:=add(start,mul(div(k,2),128))
-            for {let at:=start} lt(at,end) {at:=add(at,128)} {
+            let end:=add(start,mul(div(k,2),160))
+            for {let at:=start} lt(at,end) {at:=add(at,160)} {
                 PAIR
                 switch eq(at,start)
                 case 1 {factor:=pair}
@@ -374,49 +450,12 @@ def assembly_closing_math(source):
     return source.replace(original,replacement,1)
 
 
-def wide_dot_helpers():
-    """Unreduced tower products; at most 1024 terms keep all lanes <2^128."""
-    original=block((ROOT/'src/NativeFieldArithmetic.sol').read_text(),'function times(')
-    split=original.index('            let wide:=')
-    product=original[:split].replace('function times(packedLeft,packedRight) -> result {',
-        'function wideTimes(packedLeft,packedRight) -> ac,bd,cross {',1)
-    for name in ('ac','bd','cross'):
-        assert product.count('let '+name+':=')==1
-        product=product.replace('let '+name+':=',name+':=',1)
-    marker='function wideTimes(packedLeft,packedRight) -> ac,bd,cross {\n'
-    product=product.replace(marker,marker+'''            if or(lt(packedLeft,2),lt(packedRight,2)) {
-                let value:=mul(packedLeft,packedRight)
-                let spread:=or(value,shl(64,value))
-                let mask:=0xffffffff000000000000000000000000ffffffff
-                ac:=and(spread,mask) cross:=and(shr(32,spread),mask)
-                leave
-            }
-''',1)+'\n}'
-    reduce='function reduceWide(ac,bd,cross) -> result {\n'+original[split:]
-    return '\n'+product+'\n'+reduce+'\n'
-
-
-def matrix_helpers(left_only=False):
-    source=(Path(__file__).parent/'matrix.yul.in').read_text()
-    if left_only:
-        before='''    let q:=mload(add(at,128))
-    if or(lt(a,2),lt(q,2)){result:=mul(a,q) leave}'''
-        assert source.count(before)==1
-        source=source.replace(before,'    if lt(a,2){result:=mul(a,mload(add(at,128))) leave}',1)
-    return source
-
-
 def branchless_product_helpers(source):
-    """The complete tower/matrix formulas also cover canonical zero and one."""
-    for name in ('times','wideTimes','matrixTimes'):
-        marker='function '+name+'('
-        if marker not in source:continue
-        original=block(source,marker)
-        updated=original
-        for condition in ('if or(lt(packedLeft,2)','if lt(a,2)','if or(lt(a,2)'):
-            if condition in updated:updated=updated.replace(block(updated,condition),'',1)
-        source=source.replace(original,updated,1)
-    return source
+    """The complete product formula also covers canonical zero and one."""
+    original=block(source,'function times(')
+    condition='if or(lt(lhs,2),lt(rhs,2))'
+    assert original.count(condition)==1
+    return source.replace(original,original.replace(block(original,condition),'',1),1)
 
 
 def transposed_initial_math(source):
@@ -455,14 +494,14 @@ def assembly_initial_query_evaluator(source,transposed=False):
         helper='''function firstDot(source,offset,weights) -> result {
                 if iszero(mload(weights)){mstore(0,shl(224,INVALID)) revert(0,4)}
                 let n:=mload(add(weights,32))
-                if or(or(gt(n,65534),iszero(eq(mload(weights),add(1,mul(4,div(add(n,3),4)))))),or(gt(offset,mload(source)),gt(n,div(sub(mload(source),offset),4)))){
+                if or(or(gt(n,65534),iszero(eq(mload(weights),add(1,mul(5,div(add(n,3),4)))))),or(gt(offset,mload(source)),gt(n,div(sub(mload(source),offset),4)))){
                     mstore(0,shl(224,INVALID)) revert(0,4)
                 }
                 BODY
             }'''.replace('INVALID',invalid).replace('BODY',body)
     # A Yul function parameter may not shadow the parent Solidity local.
     helper=re.sub(r'\bweights\b','dotWeights',helper)
-    plus=block((ROOT/'src/NativeFieldArithmetic.sol').read_text(),'function plus(')
+    plus=field_functions('plus')
     replacement='''assembly("memory-safe") {
             DOT
             PLUS
@@ -482,6 +521,61 @@ def assembly_initial_query_evaluator(source,transposed=False):
             }
         }'''.replace('DOT',helper).replace('PLUS',plus)
     if transposed:replacement=replacement.replace('offset:=add(offset,mul(mload(rootWeights),2))','offset:=add(offset,mul(mload(add(rootWeights,32)),4))')
+    return source.replace(original,replacement,1)
+
+
+def wide_query_evaluator(source):
+    """Fold query rows in the wide encoding, one conversion per row element.
+
+    Shape, coordinate and field-byte guards of foldRows are untouched; only
+    the per-row multilinear fold changes its internal number encoding. The
+    fold order and the result equal mleDiscard over packedExtensions.
+    """
+    original='''        for(uint256 q;q<values.length;++q){
+            values[q]=N.mleDiscard(F.packedExtensions(packed,q*stride,width),coordinates);
+        }'''
+    assert source.count(original)==1,'query row fold changed'
+    functions=load_extension_function()+field_functions('spread','compress','widePlus','wideTimes')
+    replacement='''        uint256[] memory row=new uint256[](width);
+        assembly("memory-safe") {
+            FUNCTIONS
+            let lanePrime:=0x7f00000100000fe00000200001fc00000400003f800000800007f000001
+            let pointData:=add(coordinates,32)
+            let pointEnd:=add(pointData,mul(mload(coordinates),32))
+            // coordinates is this call's own copy of the checked point.
+            for {let at:=pointData} lt(at,pointEnd) {at:=add(at,32)} {mstore(at,spread(mload(at)))}
+            let rowData:=add(row,32)
+            let src:=add(packed,32)
+            let out:=add(values,32)
+            let outEnd:=add(out,mul(mload(values),32))
+            // A 20-byte element is read as a full word; loadE drops the 12
+            // bytes that follow it, which are other allocated memory at most.
+            for {} lt(out,outEnd) {out:=add(out,32)} {
+                switch eq(pointData,pointEnd)
+                case 1 {mstore(rowData,loadE(mload(src))) src:=add(src,20)}
+                default {
+                    // First level straight from the row bytes. b-a+p stays
+                    // below 2p<2^32 per lane, as the first factor admits;
+                    // every coordinate is canonical.
+                    let n:=shr(1,width)
+                    let first:=mload(pointData)
+                    for {let dst:=rowData let rowEnd:=add(rowData,mul(n,32))} lt(dst,rowEnd) {dst:=add(dst,32) src:=add(src,40)} {
+                        let a:=loadE(mload(src))
+                        mstore(dst,widePlus(a,wideTimes(sub(add(loadE(mload(add(src,20))),lanePrime),a),first)))
+                    }
+                    for {let at:=add(pointData,32)} lt(at,pointEnd) {at:=add(at,32)} {
+                        n:=shr(1,n)
+                        let x:=mload(at)
+                        let rowEnd:=add(rowData,mul(n,32))
+                        for {let dst:=rowData let from:=rowData} lt(dst,rowEnd) {dst:=add(dst,32) from:=add(from,64)} {
+                            let a:=mload(from)
+                            mstore(dst,widePlus(a,wideTimes(sub(add(mload(add(from,32)),lanePrime),a),x)))
+                        }
+                    }
+                }
+                mstore(out,compress(mload(rowData)))
+            }
+        }'''.replace('FUNCTIONS',functions)
     return source.replace(original,replacement,1)
 
 
@@ -656,77 +750,53 @@ def windowed_whir_points(source):
     return source
 
 
+def load_extension_function():
+    """LE32 wire lanes to a wide value, without a full byte reversal."""
+    lane=0xffffffff
+    # Every sum below adds values with disjoint bits, so add equals or; the
+    # optimizer leaves these sums alone, where it would re-associate the masks
+    # of the equivalent or-expression into a longer instruction sequence.
+    return f'''function loadE(w) -> x {{
+      // Two swaps turn each leading four-byte group into its integer; lane i
+      // then moves from bit 224-32*i to bit 51*i. Later bytes are dropped.
+      w := add(shl(8,and(w,0x00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff)),and(shr(8,w),0x00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff))
+      w := add(shl(16,and(w,0x0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff)),and(shr(16,w),0x0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff))
+      x := add(add(shr(224,w),and(shr(141,w),{hex(lane<<51)})),add(add(and(shr(58,w),{hex(lane<<102)}),and(shl(25,w),{hex(lane<<153)})),and(shl(108,w),{hex(lane<<204)})))
+    }}
+'''
+
+
 def proof_cache_module_source(c):
     """Native conversion of immutable approved ranges; no validity result."""
     assert c.proof_cache_ranges and c.proof_cache_indices
-    reverse=block((ROOT/'src/NativeProofCache.sol').read_text(),'function reversePair(')
     ranges=c.proof_cache_ranges;total=0
     for at in range(0,len(ranges),6):
         first=int.from_bytes(ranges[at:at+4],'big');count=int.from_bytes(ranges[at+4:at+6],'big')
-        assert count>0 and first+4*count<=c.meta['field_count']
+        assert count>0 and first+5*count<=c.meta['field_count']
         total+=count
     assert total==len(c.proof_cache_indices)
-    size=16*total+16;range_at=(size+63)&~31
+    # One wide word per operand. The descriptor table follows the output and
+    # leaves one word for its last unaligned read.
+    size=32*total;range_at=size+32
     return f'''object "ProofCacheModule" {{
       code {{datacopy(0,dataoffset("Runtime"),datasize("Runtime")) return(0,datasize("Runtime"))}}
       object "Runtime" {{code {{
-        {reverse}
+        {load_extension_function()}
         if iszero(eq(calldatasize(),{4*c.meta['field_count']})){{revert(0,0)}}
 
         let dst:=0 let at:={range_at} let end:=add(at,{len(ranges)})
         datacopy(at,dataoffset("Ranges"),{len(ranges)})
         for {{}} lt(at,end) {{at:=add(at,6)}} {{
             let descriptor:=mload(at)
-            let count:=and(shr(208,descriptor),0xffff)
             let src:=mul(shr(224,descriptor),4)
-            let bulkEnd:=add(dst,mul(and(count,not(7)),16))
-            let pairEnd:=add(dst,mul(and(count,not(1)),16))
-            for {{}} lt(dst,bulkEnd) {{dst:=add(dst,128) src:=add(src,128)}} {{
-                mstore(dst,reversePair(calldataload(src)))
-                mstore(add(dst,32),reversePair(calldataload(add(src,32))))
-                mstore(add(dst,64),reversePair(calldataload(add(src,64))))
-                mstore(add(dst,96),reversePair(calldataload(add(src,96))))
-            }}
-            for {{}} lt(dst,pairEnd) {{dst:=add(dst,32) src:=add(src,32)}} {{mstore(dst,reversePair(calldataload(src)))}}
-            if and(count,1) {{
-                mstore(dst,and(reversePair(calldataload(src)),not(0xffffffffffffffffffffffffffffffff)))
-                dst:=add(dst,16)
-            }}
+            // Every approved operand is five fields inside the checked input;
+            // the 12 bytes read past the last one are dropped by loadE.
+            let last:=add(dst,mul(and(shr(208,descriptor),0xffff),32))
+            for {{}} lt(dst,last) {{dst:=add(dst,32) src:=add(src,20)}} {{mstore(dst,loadE(calldataload(src)))}}
         }}
-        // The owned read guard is disjoint from the immutable descriptor table.
-        mstore({16*total},0)
         return(0,{size})
       }} data "Ranges" hex"{ranges.hex()}"}}
     }}'''
-
-
-def vectorize_proof_cache(source):
-    """Transpose eight independent words stage by stage; keep exact scalar tails.
-
-    The memory guard covers the complete owned output and immutable descriptor
-    table. Compiler spill slots therefore cannot alias either region.
-    """
-    first='mstore(dst,reversePair(calldataload(src)))'
-    start=source.index(first)
-    last='mstore(add(dst,96),reversePair(calldataload(add(src,96))))'
-    end=source.index(last,start)+len(last)
-    rows=['{']+[f'let w{i}:=calldataload(add(src,{32*i}))' for i in range(8)]
-    masks=[int('00ff'*16,16),int('0000ffff'*8,16),int('00000000ffffffff'*4,16),int('0000000000000000ffffffffffffffff'*2,16)]
-    for shift,mask in zip((8,16,32,64),masks):
-        rows.append('{let mask:='+hex(mask))
-        rows.extend(f'w{i}:=or(shl({shift},and(w{i},mask)),and(shr({shift},w{i}),mask))' for i in range(8))
-        rows.append('}')
-    rows.extend(f'mstore(add(dst,{32*i}),w{i})' for i in range(8))
-    rows.append('}')
-    source=source[:start]+'\n'.join(rows)+source[end:]
-    source=source.replace('and(count,not(7))','and(count,not(15))',1)
-    source=source.replace('dst:=add(dst,128) src:=add(src,128)','dst:=add(dst,256) src:=add(src,256)',1)
-    # The trusted generator places its descriptor table beyond the output.
-    at=int(re.search(r'let at:=(\d+)',source)[1])
-    ranges=re.search(r'data "Ranges" hex"([0-9a-f]+)"',source)[1]
-    guard=(at+len(bytes.fromhex(ranges))+31)&~31
-    assert source.count('let dst:=0')==1
-    return source.replace('let dst:=0',f'pop(memoryguard({guard})) let dst:=0',1)
 
 
 def offload_cache_entry(source,c,cache_module):
@@ -743,7 +813,7 @@ def offload_cache_entry(source,c,cache_module):
     source=source.replace(original,'',1)
     needle='   if(wire[5]==0x02) Dictionary.decodeInto'
     assert source.count(needle)==1
-    nf=c.meta['field_count'];size=16*len(c.proof_cache_indices)+16
+    nf=c.meta['field_count'];size=32*len(c.proof_cache_indices)
     assert c.context_bytes==c.packet+c.wire_bytes+size
     call=f'''   address cacheTarget=proofCacheModule;
    assembly("memory-safe") {{
@@ -888,36 +958,40 @@ def monomial_yul_core(source,horner_steps=2):
         horner_body=re.sub(r'\b'+old+r'\b',new,horner_body)
     assert horner_steps in (2,4)
     if horner_steps==4:
+        # acc and top are reduced below p and coefficients are canonical, so
+        # every lane of a four-step row is at most 4*(p-1)^2+(p-1).
         assert 4*(P-1)**2+(P-1)<1<<64
         reduce='acc:=or(or(mod(and(product,mask),p),shl(64,mod(and(shr(64,product),mask),p))),or(shl(128,mod(and(shr(128,product),mask),p)),shl(192,mod(shr(192,product),p))))'
         horner_body='''
                 let start:=coefficientStart
                 let at:=add(start,mul(coefficientCount,32))
-                let acc:=0 let p:=0x7f000001 let mask:=0xffffffffffffffff
-                switch eq(coefficientCount,1)
-                case 1 {acc:=calldataload(start)}
+                let acc:=0 let top:=0 let p:=0x7f000001 let mask:=0xffffffffffffffff
+                switch eq(coefficientCount,2)
+                case 1 {acc:=calldataload(start) top:=calldataload(add(start,32))}
                 default {
                     let x2:=mulmod(basePoint,basePoint,p)
                     let x3:=mulmod(x2,basePoint,p)
                     let x4:=mulmod(x2,x2,p)
-                    if mod(coefficientCount,4) {
-                        at:=sub(at,64)
-                        let product:=add(mul(calldataload(add(at,32)),basePoint),calldataload(at))
+                    if mod(coefficientCount,8) {
+                        at:=sub(at,128)
+                        let product:=add(mul(calldataload(add(at,64)),basePoint),calldataload(at))
                         REDUCE
+                        top:=mod(add(mul(calldataload(add(at,96)),basePoint),calldataload(add(at,32))),p)
                     }
                     for {} gt(at,start) {} {
-                        at:=sub(at,128)
-                        let product:=add(add(mul(acc,x4),mul(calldataload(add(at,96)),x3)),add(add(mul(calldataload(add(at,64)),x2),mul(calldataload(add(at,32)),basePoint)),calldataload(at)))
+                        at:=sub(at,256)
+                        let product:=add(add(mul(acc,x4),mul(calldataload(add(at,192)),x3)),add(add(mul(calldataload(add(at,128)),x2),mul(calldataload(add(at,64)),basePoint)),calldataload(at)))
                         REDUCE
+                        top:=mod(add(add(mul(top,x4),mul(calldataload(add(at,224)),x3)),add(add(mul(calldataload(add(at,160)),x2),mul(calldataload(add(at,96)),basePoint)),calldataload(add(at,32)))),p)
                     }
                 }
-                polynomialValue:=or(or(and(acc,0xffffffff),shl(32,and(shr(64,acc),0xffffffff))),or(shl(64,and(shr(128,acc),0xffffffff)),shl(96,shr(192,acc))))
+                polynomialValue:=or(or(or(and(acc,0xffffffff),shl(32,and(shr(64,acc),0xffffffff))),or(shl(64,and(shr(128,acc),0xffffffff)),shl(96,shr(192,acc)))),shl(128,top))
         '''.replace('REDUCE',reduce)
     original=block(source,'function monomialPrepared(')
     replacement='''function monomialPrepared(uint256[] calldata cache,uint256 k,uint256 x,uint256[] calldata wide)
         external pure returns(uint256 factor,uint256 evaluation){
-        require(x<F.P && cache.length==4*(k/2)+1,"closing cache");
-        require(wide.length>0 && (wide.length==1 || wide.length%2==0),"closing polynomial");
+        require(x<F.P && cache.length==5*(k/2)+1,"closing cache");
+        require(wide.length>0 && (wide.length==2 || wide.length%4==0),"closing polynomial");
         assembly("memory-safe") {
             function factorCore(cacheStart,foldK,baseX) -> foldFactor,foldX {FACTOR}
             function hornerCore(coefficientStart,coefficientCount,basePoint) -> polynomialValue {HORNER}
@@ -933,36 +1007,21 @@ def monomial_yul_core(source,horner_steps=2):
     return source
 
 
-def unroll_closing_horner(source):
-    """Fast path for 32 coefficients; every other supported size uses the original.
-
-    Each four-term lane is still bounded by 4*(p-1)^2+(p-1)<2^64.
-    Coefficients and evaluation points remain dynamic, canonical field values.
-    """
-    assert 4*(P-1)**2+(P-1)<1<<64
-    reduce='acc:=or(or(mod(and(product,mask),p),shl(64,mod(and(shr(64,product),mask),p))),or(shl(128,mod(and(shr(128,product),mask),p)),shl(192,mod(shr(192,product),p))))'
-    rows=['if eq(coefficientCount,32){let acc:=0 let p:=0x7f000001 let mask:=0xffffffffffffffff let x2:=mulmod(basePoint,basePoint,p) let x3:=mulmod(x2,basePoint,p) let x4:=mulmod(x2,x2,p)']
-    for i,offset in enumerate(reversed(range(0,1024,128))):
-        term=f'add(mul(mload(add(coefficientStart,{offset+96})),x3),add(add(mul(mload(add(coefficientStart,{offset+64})),x2),mul(mload(add(coefficientStart,{offset+32})),basePoint)),mload(add(coefficientStart,{offset}))))'
-        if i:term='add(mul(acc,x4),'+term+')'
-        rows.extend(['{let product:='+term,reduce,'}'])
-    rows.extend(['polynomialValue:=or(or(and(acc,0xffffffff),shl(32,and(shr(64,acc),0xffffffff))),or(shl(64,and(shr(128,acc),0xffffffff)),shl(96,shr(192,acc))))','leave}'])
-    assert source.count('let start:=coefficientStart')==1
-    return source.replace('let start:=coefficientStart','\n'.join(rows)+'\nlet start:=coefficientStart',1)
-
-
 def native_closing_source(source):
-    """Reuse the checked paired-factor/Horner cores with an owned native driver."""
-    mono=block(source,'function monomialPrepared(')
-    factor=block(mono,'function factorCore(').replace('calldataload(','mload(')
-    horner=block(mono,'function hornerCore(').replace('calldataload(','mload(')
-    horner=unroll_closing_horner(horner)
-    field=(ROOT/'src/NativeFieldArithmetic.sol').read_text()
-    arithmetic='\n'.join(block(field,'function '+name+'(') for name in ('plus','minus','times'))
-    for old,new in [('plus','driverPlus'),('minus','driverMinus'),('times','driverTimes')]:
-        arithmetic=re.sub(r'\b'+old+r'\b',new,arithmetic)
+    """Owned native driver for the closing identity, in the wide encoding.
+
+    The driver keeps the checked evaluator's ABI, guards, cache shape and
+    exponent schedule. Its paired-factor and Horner cores are the wide
+    counterparts of NativeClosingMath; the differential tests compare the two
+    implementations on every request kind.
+    """
+    reference=block(source,'function monomialPrepared(')
+    assert 'function factorCore(' in reference and 'function hornerCore(' in reference
+    arithmetic=field_functions('spread','compress','widePlus','wideMinus','wideTimes','wideScale')
+    for old in re.findall(r'\bfunction (\w+)\(',arithmetic):
+        arithmetic=re.sub(r'\b'+old+r'\b','driver'+old[0].upper()+old[1:],arithmetic)
     template=(ROOT/'native/NativeClosingDriver.yul.in').read_text()
-    replacements={'DRIVER_ARITHMETIC':arithmetic,'FACTOR_CORE':factor,'HORNER_CORE':horner,
+    replacements={'DRIVER_ARITHMETIC':arithmetic,
                   'EVALUATE_SELECTOR':'0x'+kh(b'evaluate(uint256[],uint256[],uint256[])')[:4].hex(),
                   'INVALID_CLOSING':'0x'+kh(b'InvalidClosingInput()')[:4].hex()}
     for key,value in replacements.items():
@@ -1036,130 +1095,6 @@ def stack_register_code(code,slots,resident):
     # spill memory above that guard, disjoint from every original local slot.
     result.insert(1,'\n'.join('let '+name+':=0' for name in names.values()))
     return result
-
-
-def matrix_query_evaluator(source):
-    """Prepare each public fold coordinate once; consume only fresh row memory.
-
-    The external module retains all shape/canonicality checks. Its private
-    matrices are derived from checked coordinates, never supplied by a caller.
-    Each scalar dot is bounded by 4*p^2 < 2^64, as in the native prefix.
-    """
-    before='bytes memory packed=fields;uint256[] memory coordinates=point;'
-    assert source.count(before)==1
-    source=source.replace(before,'bytes memory packed=fields;uint256[] memory matrices=prepareCoordinates(point);',1)
-    before='N.mleDiscard(F.packedExtensions(packed,q*stride,width),coordinates)'
-    assert source.count(before)==1
-    source=source.replace(before,'foldPrepared(F.packedExtensions(packed,q*stride,width),matrices)',1)
-    packed=(ROOT/'src/NativeFieldArithmetic.sol').read_text()
-    helpers='\n'.join(block(packed,'function '+name+'(') for name in ('plus','minus'))
-    extra='''
-    function prepareCoordinates(uint256[] calldata point) private pure returns(uint256[] memory matrices){
-        matrices=new uint256[](5*point.length);
-        assembly("memory-safe"){
-            PREPARE
-            let end:=add(point.offset,mul(point.length,32))
-            let dst:=add(matrices,32)
-            for{let src:=point.offset}lt(src,end){src:=add(src,32) dst:=add(dst,160)}{
-                prepareMatrix(calldataload(src),dst)
-            }
-        }
-    }
-    function foldPrepared(uint256[] memory row,uint256[] memory matrices) private pure returns(uint256 folded){
-        assembly("memory-safe"){
-            MATRIX
-            ARITHMETIC
-            let end:=add(add(matrices,32),mul(mload(matrices),32))
-            let data:=add(row,32)
-            let n:=mload(row)
-            for{let at:=add(matrices,32)}lt(at,end){at:=add(at,160)}{
-                n:=shr(1,n)
-                let rowEnd:=add(data,mul(n,32))
-                for{let dst:=data let src:=data}lt(dst,rowEnd){dst:=add(dst,32) src:=add(src,64)}{
-                    let a:=mload(src)
-                    mstore(dst,plus(a,matrixTimes(minus(mload(add(src,32)),a),at)))
-                }
-            }
-            folded:=mload(data)
-        }
-    }
-'''.replace('PREPARE',block(matrix_helpers(True),'function prepareMatrix(')).replace('MATRIX',block(matrix_helpers(True),'function matrixTimes(')).replace('ARITHMETIC',helpers)
-    end=source.rfind('}')
-    return source[:end]+extra+source[end:]
-
-
-def tensor_query_evaluator(source):
-    """Prepare the exact MLE basis once; defer the four dot reductions.
-
-    For canonical E4 inputs, each radix-64 scalar convolution is below 4*p^2.
-    The preserved point-length bound gives at most 2^24 terms, so each scalar
-    accumulator is below 2^88. The paired decoder consumes exactly two 16-byte
-    E4 values per word; width=1 uses only the checked first half-word.
-    """
-    assert 4*(P-1)**2 < 1<<64
-    assert (1<<24)*4*(P-1)**2 < 1<<88
-    before='uint256[] memory matrices=prepareCoordinates(point);uint256[] memory row=new uint256[](width>>1);'
-    assert source.count(before)==1,'stream query setup changed'
-    source=source.replace(before,'uint256[] memory basis=prepareBasis(point);',1)
-    before='foldStream(fields,q*stride,width,matrices,row)'
-    assert source.count(before)==1,'stream query call changed'
-    source=source.replace(before,'foldBasis(fields,q*stride,width,basis)',1)
-    source=source.replace(block(source,'function prepareCoordinates('),'',1)
-    source=source.replace(block(source,'function foldStream('),'',1)
-    extra=(Path(__file__).parent/'tensor-query.sol.in').read_text()
-    end=source.rfind('}')
-    return source[:end]+extra+source[end:]
-
-
-def stream_query_evaluator(source):
-    """Fold the first adjacent pairs directly from checked packed calldata.
-
-    The outer module validates every field and fixes width/query bounds. One
-    owned half-row is completely overwritten per query, then consumed in place.
-    No proof, coordinate or matrix memory is modified.
-    """
-    before='bytes memory packed=fields;uint256[] memory matrices=prepareCoordinates(point);'
-    assert source.count(before)==1
-    source=source.replace(before,'uint256[] memory matrices=prepareCoordinates(point);uint256[] memory row=new uint256[](width>>1);',1)
-    before='foldPrepared(F.packedExtensions(packed,q*stride,width),matrices)'
-    assert source.count(before)==1
-    source=source.replace(before,'foldStream(fields,q*stride,width,matrices,row)',1)
-    arithmetic=(ROOT/'src/NativeFieldArithmetic.sol').read_text()
-    helpers='\n'.join(block(arithmetic,'function '+name+'(') for name in ('plus','minus'))
-    replacement='''function foldStream(bytes calldata fields,uint256 offset,uint256 width,uint256[] memory matrices,uint256[] memory row)
-        private pure returns(uint256 folded){
-        assembly("memory-safe"){
-            REVERSE
-            MATRIX
-            ARITHMETIC
-            let source:=add(fields.offset,offset)
-            switch eq(width,1)
-            case 1 {folded:=shr(128,reversePair(calldataload(source)))}
-            default {
-                let at:=add(matrices,32)
-                let data:=add(row,32)
-                let n:=shr(1,width)
-                let firstEnd:=add(data,mul(n,32))
-                for{let dst:=data}lt(dst,firstEnd){dst:=add(dst,32) source:=add(source,32)}{
-                    let pair:=reversePair(calldataload(source))
-                    let a:=shr(128,pair)
-                    let b:=and(pair,0xffffffffffffffffffffffffffffffff)
-                    mstore(dst,plus(a,matrixTimes(minus(b,a),at)))
-                }
-                let end:=add(at,mul(mload(matrices),32))
-                for{at:=add(at,160)}lt(at,end){at:=add(at,160)}{
-                    n:=shr(1,n)
-                    let rowEnd:=add(data,mul(n,32))
-                    for{let dst:=data let src:=data}lt(dst,rowEnd){dst:=add(dst,32) src:=add(src,64)}{
-                        let a:=mload(src)
-                        mstore(dst,plus(a,matrixTimes(minus(mload(add(src,32)),a),at)))
-                    }
-                }
-                folded:=mload(data)
-            }
-        }
-    }'''.replace('REVERSE',block((ROOT/'src/NativeProofCache.sol').read_text(),'function reversePair(')).replace('MATRIX',block(matrix_helpers(True),'function matrixTimes(')).replace('ARITHMETIC',helpers)
-    return source.replace(block(source,'function foldPrepared('),replacement,1)
 
 
 def recycle_whir_scratch(source):
@@ -1238,7 +1173,7 @@ def check_fixed_whir_geometry(cfg,roots,stripes,point,p):
         assert len(leaves)==queries*period,'query leaf count'
         for i,leaf in enumerate(leaves):
             rows=stripes[i%period] if r==0 else 1
-            width=1<<rc['fold'] if r==0 else 4<<rc['fold']
+            width=1<<rc['fold'] if r==0 else 5<<rc['fold']
             assert len(leaf['values'])==rows and all(len(row)==width for row in leaf['values']),'packed Merkle shape'
             assert len(leaf['path'])==domain,'path view height'
             path=leaf['path']
@@ -1414,7 +1349,7 @@ def fused_base_whir(source, config):
         private pure returns(uint256[] memory values) {
         require(r>0,"packed continuation round");
         Leaf memory leaf=p.openings[r][q];
-        checkMerkle(leaf,p.roots[r-1],index,w.domainLog,1,4<<fold);
+        checkMerkle(leaf,p.roots[r-1],index,w.domainLog,1,5<<fold);
         return F.packedExtensions(leaf.source,leaf.offset,1<<fold);
     }
 
@@ -1467,8 +1402,8 @@ def closing_module_whir(source):
         uint256[] memory requests=new uint256[](words);uint256 cursor;
         for(uint256 i;i<w.count;++i){
             Constraint memory a=w.constraints[i];
-            uint256 header=a.coeff|(a.vars<<128);
-            if(a.monomial){requests[cursor++]=header|(1<<136)|(a.point[0]<<160);}
+            uint256 header=a.coeff|(a.vars<<160);
+            if(a.monomial){requests[cursor++]=header|(1<<168)|(a.point[0]<<192);}
             else{
                 require(a.point.length==a.vars,"closing point shape");
                 requests[cursor++]=header;
@@ -1516,7 +1451,10 @@ def calldata_whir_math(source):
     first=first.replace('let src:=add(add(source,32),offset)','let src:=add(source.offset,offset)',1).replace('mload(src)','calldataload(src)')
     packed=block((ROOT/'src/KoalaBear.sol').read_text(),'function packedExtensions(')
     packed=packed.replace('function packedExtensions(','function packedExtensionsCalldata(',1).replace('bytes memory source','bytes calldata source',1)
-    packed=packed.replace('let src := add(add(source, 32), offset)','let src := add(source.offset, offset)',1).replace('mload(src)','calldataload(src)')
+    for before,after in (('mload(add(add(add(source, 32), offset), mul(i, 20)))','calldataload(add(add(source.offset, offset), mul(i, 20)))'),
+                         ('values[i] = reverse(w) &','values[i] = F.reverse(w) &')):
+        assert packed.count(before)==1,before
+        packed=packed.replace(before,after,1)
     end=source.rfind('}')
     return source[:end]+first+'\n'+packed+'\n'+source[end:]
 
@@ -1581,7 +1519,7 @@ def offload_query_whir(source):
     }
     function checkContinuation(Proof memory p,Work memory w,uint256 r,uint256 q,uint256 index,uint256 fold) private pure {
         require(r>0,"continuation round");
-        checkMerkle(p.openings[r][q],p.roots[r-1],index,w.domainLog,1,4<<fold);
+        checkMerkle(p.openings[r][q],p.roots[r-1],index,w.domainLog,1,5<<fold);
     }
 
 '''
@@ -1589,8 +1527,11 @@ def offload_query_whir(source):
     return source.replace('    function verify(',helpers+'    function verify(',1)
 
 
-def compile_contract_artifact(solc, source_dir,unit,contract,runs=1):
-    """Compile one independent unit; pin each unit's optimizer settings."""
+def compile_contract_artifact(solc, source_dir,unit,contract,runs=1,deployed=True):
+    """Compile one independent unit; pin each unit's optimizer settings.
+
+    Only a unit that is never deployed may skip the EIP-170 bound.
+    """
     sources={}
     def collect(name):
         if name in sources:return
@@ -1612,7 +1553,7 @@ def compile_contract_artifact(solc, source_dir,unit,contract,runs=1):
     if errors:raise RuntimeError('\n'.join(errors))
     artifact=output['contracts'][unit][contract]['evm']
     runtime=bytes.fromhex(artifact['deployedBytecode']['object'])
-    assert len(runtime)<=MAX_CODE,f'{contract} runtime exceeds EIP-170: {len(runtime)} bytes'
+    assert not deployed or len(runtime)<=MAX_CODE,f'{contract} runtime exceeds EIP-170: {len(runtime)} bytes'
     return artifact
 
 
@@ -1685,8 +1626,8 @@ class Compiler:
             index=ref&0x0fffffff
             if ref&0x40000000:return fields.get(index)
             if ref&0x20000000:
-                limbs=[fields.get(index+j) for j in range(4)]
-                return limbs[0] if limbs[0] is not None and limbs[1:]==[0,0,0] else None
+                limbs=[fields.get(index+j) for j in range(5)]
+                return limbs[0] if limbs[0] is not None and limbs[1:]==[0,0,0,0] else None
             if ref&0x10000000:return None
             return registers.get(ref)
         def bind(ref,known,at):
@@ -1695,7 +1636,7 @@ class Compiler:
             if ref&0x40000000:
                 record('fields',index,known,at);statistics['proof_bindings']+=1
             elif ref&0x20000000:
-                for j in range(4):record('fields',index+j,known if j==0 else 0,at)
+                for j in range(5):record('fields',index+j,known if j==0 else 0,at)
                 statistics['proof_bindings']+=1
             elif not ref&0x10000000:record('registers',ref,known,at)
         optimized=[]
@@ -1755,7 +1696,7 @@ class Compiler:
         return result
 
     def prepare_proof_cache(self):
-        """Cache only E4 operands actually read by native arithmetic/checks."""
+        """Cache only E5 operands actually read by native arithmetic/checks."""
         refs=set()
         for at,instruction in enumerate(self.ops):
             if at in getattr(self,'dead_ops',()):continue
@@ -1770,11 +1711,12 @@ class Compiler:
         indices=sorted(refs)
         self.proof_cache_indices=indices
         start=self.packet+self.wire_bytes
-        self.proof_cache_offsets={index:start+16*i for i,index in enumerate(indices)}
-        self.context_bytes=start+16*len(indices)+16  # last overlapping store guard
+        # One wide word per cached operand.
+        self.proof_cache_offsets={index:start+32*i for i,index in enumerate(indices)}
+        self.context_bytes=start+32*len(indices)
         ranges=[]
         for index in indices:
-            if ranges and ranges[-1][0]+4*ranges[-1][1]==index and ranges[-1][1]<65535:
+            if ranges and ranges[-1][0]+5*ranges[-1][1]==index and ranges[-1][1]<65535:
                 ranges[-1][1]+=1
             else:ranges.append([index,1])
         self.proof_cache_ranges=b''.join(first.to_bytes(4,'big')+count.to_bytes(2,'big') for first,count in ranges)
@@ -1820,14 +1762,21 @@ class Compiler:
         mask=self.live_masks[at]
         return [i for i in range(self.registers) if mask>>i&1]
 
-    def check_arithmetic_types(self):
+    def check_arithmetic_types(self,initial='F'):
         """Prove packed arithmetic preconditions for every possible packet.
 
         The entrypoint canonicalizes all wire fields. Hashes remain unrestricted
         256-bit values and cannot flow into field arithmetic. Physical register
         types follow every overwrite, with sources checked before destinations.
         """
-        kinds=['F']*self.registers  # entrypoint initializes all registers to zero
+        # The entrypoint initializes all registers to zero, a base field.
+        # Synthetic differential tests preload extension registers instead.
+        assert initial in ('F','E')
+        kinds=[initial]*self.registers
+        events=[[(-1,initial)] for _ in range(self.registers)]
+        def assign(at,register,value):
+            kinds[register]=value
+            if events[register][-1][1]!=value:events[register].append((at,value))
         def kind(value):
             self.ref(value)  # includes proof, constant and register bounds
             if value&0x80000000:return 'F'
@@ -1835,17 +1784,17 @@ class Compiler:
             if value&0x20000000:return 'E'
             if value&0x10000000:return 'H'
             return kinds[value]
-        for op,dst,*args in self.ops:
+        for at,(op,dst,*args) in enumerate(self.ops):
             if op not in (8,10,11,12,14,17):assert 0 <= dst < self.registers
             if op in (4,5,6,20,21,22,23):
                 a,b=map(kind,args)
                 assert a in ('F','E') and b in ('F','E'),'noncanonical arithmetic operand'
                 if op in (20,21,22):assert a==b=='F','base arithmetic requires base fields'
                 if op==23:assert b=='F','scalar multiplication requires a base scalar'
-                kinds[dst]='E' if 'E' in (a,b) else 'F'
+                assign(at,dst,'E' if 'E' in (a,b) else 'F')
             elif op==7:
                 a=kind(args[0]);assert a in ('F','E'),'noncanonical inverse operand'
-                kinds[dst]=a
+                assign(at,dst,a)
             elif op in (10,11,14,17):
                 a=kind(args[1] if op==14 else args[0])
                 assert a in (('F','E') if op==11 else ('F',)),'noncanonical transcript/public operand'
@@ -1853,16 +1802,31 @@ class Compiler:
                 for value in args:kind(value)
             elif op==12:
                 kind(args[0])
-            elif op==13:kinds[dst]='E'
+            elif op==13:assign(at,dst,'E')
             elif op==15:
                 assert 0 <= args[0] < 1<<256
-                kinds[dst]='H'
+                assign(at,dst,'H')
             elif op in (16,18):
                 assert dst+7<self.registers
                 if op==16:kind(args[0])
-                kinds[dst:dst+8]=['F']*8
+                for j in range(8):assign(at,dst+j,'F')
             else:raise ValueError(('unsupported typed opcode',op))
         self.final_register_kinds=kinds
+        self.register_kind_events=events
+
+    def kind_before(self,value,at):
+        """Kind of an operand as instruction `at` reads it.
+
+        Kernels hold extension values in the wide encoding and exchange
+        registers with the root in the packed one; this decides which
+        boundary values are converted. Hashes are never converted.
+        """
+        if value&0x80000000 or value&0x40000000:return 'F'
+        if value&0x20000000:return 'E'
+        if value&0x10000000:return 'H'
+        import bisect
+        events=self.register_kind_events[value]
+        return events[bisect.bisect_left([x for x,_ in events],at)-1][1]
 
     def field_kind(self,value):
         """Canonical kind at the handoff to the authenticated WHIR tail."""
@@ -1883,11 +1847,11 @@ class Compiler:
             assert index < self.meta['field_count']
             return f'le32(calldataload({self.packet+38+4*index}))'
         if value & 0x20000000:
-            assert index+3 < self.meta['field_count']
+            assert index+4 < self.meta['field_count']
             cached=getattr(self,'proof_cache_offsets',{}).get(index)
-            if cached is not None:return f'shr(128,calldataload({cached}))'
-            # Four LE32 lanes reverse as one 128-bit little-endian integer.
-            return f'reverse128(shr(128,calldataload({self.packet+38+4*index})))'
+            # A cache entry is one word, already in the wide encoding.
+            if cached is not None:return f'calldataload({cached})'
+            return f'loadE(calldataload({self.packet+38+4*index}))'
         if value & 0x10000000:
             assert index < self.meta['hash_count']
             return f'calldataload({self.packet+38+4*self.meta["field_count"]+32*index})'
@@ -1939,8 +1903,8 @@ class Compiler:
         if step<0:pointer=f'sub({at},mul(j,{-step}))'
         return {'constant':str(at),'register':f'mload({pointer})',
                 'base':f'le32(calldataload({pointer}))',
-                'extension':f'reverse128(shr(128,calldataload({pointer})))',
-                'cached':f'shr(128,calldataload({pointer}))',
+                'extension':f'loadE(calldataload({pointer}))',
+                'cached':f'calldataload({pointer})',
                 'hash':f'calldataload({pointer})'}[kind]
 
     def arithmetic_loop(self,start,end,slots):
@@ -1969,21 +1933,6 @@ class Compiler:
         left=self.indexed_ref(operands[0][0],operands[1][0],slots)
         right=self.indexed_ref(operands[0][1],operands[1][1],slots)
         target=256+32*slots[temp];total=256+32*slots[acc]
-        # Delaying reductions is valid only for independent dot terms. In
-        # particular an affine address sequence may still read temp or acc.
-        independent=all(value not in (temp,acc) for pair in operands[:n] for value in pair)
-        if getattr(self,'fused_dot',False) and independent and n<=1024:
-            final_temp=not hasattr(self,'live_masks') or bool(self.live_masks[start+2*n]>>temp&1)
-            keep=f'if eq(j,{n-1}) {{mstore({target},reduceWide(ac,bd,cross))}}' if final_temp else ''
-            return n,f'''{{ // native batch dot terms: {n}
-                let acSum:=0 let bdSum:=0 let crossSum:=0
-                for {{let j:=0}} lt(j,{n}) {{j:=add(j,1)}} {{
-                    let ac,bd,cross:=wideTimes({left},{right})
-                    acSum:=add(acSum,ac) bdSum:=add(bdSum,bd) crossSum:=add(crossSum,cross)
-                    {keep}
-                }}
-                mstore({total},plus(mload({total}),reduceWide(acSum,bdSum,crossSum)))
-            }}'''
         return n,f'''for {{let j:=0}} lt(j,{n}) {{j:=add(j,1)}} {{
           mstore({target},times({left},{right}))
           mstore({total},plus(mload({total}),mload({target})))
@@ -1998,45 +1947,9 @@ class Compiler:
             index=args[0]&0x0fffffff
             if next_field is not None and index!=next_field:break
             if first is None:first=index
-            next_field=index+(1 if op==10 else 4);count+=1
+            next_field=index+(1 if op==10 else 5);count+=1
         if count<2:return None
         return count,f'appendProof({self.packet+38+4*first},{4*(next_field-first)})'
-
-    def matrix_plan(self,start,end,slots):
-        """Cache hot multiplicands by exact immutable reference/register version.
-
-        This never shares a cache across an overwrite, even when physical
-        register numbers are reused. Existing arithmetic loops stay intact.
-        """
-        if not getattr(self,'matrix_cache',False):return {},[]
-        skipped=set();at=start
-        while at<end:
-            if at in getattr(self,'dead_ops',()):at+=1;continue
-            loop=self.arithmetic_loop(at,end,slots)
-            if loop:
-                skipped.update(range(at,at+2*loop[0]));at+=2*loop[0]
-            else:at+=1
-        from collections import defaultdict
-        versions={v:-1 for v in slots};positions=defaultdict(set);eligible={}
-        for at in range(start,end):
-            op,dst,*args=self.ops[at]
-            if op==6 and at not in skipped and at not in getattr(self,'dead_ops',()) and self.identity_source(self.ops[at]) is None:
-                keys=[('reference',v) if v&0xf0000000 else ('register',v,versions[v]) for v in args]
-                eligible[at]=keys
-                for key in set(keys):positions[key].add(at)
-            count=8 if op in (16,18) else 1 if op in (4,5,6,7,13,15,20,21,22,23) else 0
-            for v in range(dst,dst+count):versions[v]=at
-        covered=set();plan={};factors=[]
-        for _ in range(32):
-            if not positions:break
-            # Stable tie-breaking keeps generated bytecode reproducible.
-            key=max(positions,key=lambda x:(len(positions[x]-covered),x))
-            uses=positions.pop(key)-covered
-            if len(uses)<getattr(self,'matrix_min_uses',8):break
-            index=len(factors);first=min(uses);factors.append((key,first,len(uses)))
-            for at in uses:plan[at]=(index,eligible[at].index(key),at==first)
-            covered.update(uses)
-        return plan,factors
 
     def register_access(self, start, end):
         """Exact reads-before-writes and final writes, including aliased slots.
@@ -2078,7 +1991,8 @@ class Compiler:
         lazy_mode=getattr(self,'lazy_linear_products',False) and (lazy_spans is None or any(lo<=start and end<=hi for lo,hi in lazy_spans))
         identity_spans=getattr(self,'identity_branch_spans',None) or []
         branchless=getattr(self,'branchless_products',False) and not any(lo<=start and end<=hi for lo,hi in identity_spans)
-        if lazy_mode:assert getattr(self,'tower_mulmod',False) and branchless,'lazy linear products require the complete tower formula'
+        if lazy_mode:assert branchless,'lazy linear products require the complete product formula'
+        kind=self.kind_before
         lazy=set()
         raw_ref=lambda value:self.ref(value,slots)
         ref=lambda value:('reducePacked('+raw_ref(value)+')') if value&0xf0000000==0 and value in lazy else raw_ref(value)
@@ -2098,13 +2012,12 @@ class Compiler:
         batch_count=len(inverse_ops)
         batch_map={index:batch_start+64*batch_count+32*j for j,(index,_) in enumerate(inverse_ops)}
         guard+=96*batch_count
-        matrix_plan,matrix_factors=self.matrix_plan(start,end,slots)
-        matrix_start=guard;guard+=160*len(matrix_factors)
         fast_poseidon=getattr(self,'fast_poseidon',False)
-        functions = helpers(len(used), bool(poseidons),poseidons[0][-1] if poseidons and fast_poseidon else None,getattr(self,'tower_mulmod',False),getattr(self,'bulk_observe',False),getattr(self,'fast_sample',False),getattr(self,'loop_partial_rounds',False),getattr(self,'tracked_partial_sum',False))
+        functions = helpers(len(used), bool(poseidons),poseidons[0][-1] if poseidons and fast_poseidon else None,getattr(self,'bulk_observe',False),getattr(self,'fast_sample',False),getattr(self,'loop_partial_rounds',False),getattr(self,'tracked_partial_sum',False))
         context_bytes=getattr(self,'context_bytes',self.packet+self.wire_bytes)
         code = [f'mstore(0x40,memoryguard({guard}))\nif iszero(eq(calldatasize(),{context_bytes})) {{ revert(0,0) }}\ncalldatacopy({t},{32*self.registers},288)']
-        code += [f'mstore({256+32*slots[value]},calldataload({32*value}))' for value in inputs]
+        # Root registers are packed; extension inputs become wide here.
+        code += [f'mstore({256+32*slots[value]},'+(f'spread(calldataload({32*value}))' if kind(value,start)=='E' else f'calldataload({32*value})')+')' for value in inputs]
         if inverse_ops:
             for j,(_,value) in enumerate(inverse_ops):code.append(f'mstore({batch_start+32*j},{ref(value)})')
             code.append(f'''{{let product:=1
@@ -2147,17 +2060,21 @@ class Compiler:
                 continue
             if op in (4,5,6,20,21,22,23):
                 a,b = map(ref,args)
-                if lazy_mode and op==6 and i not in matrix_plan:a,b=map(raw_ref,args)
+                if lazy_mode and op==6:
+                    # times(a,b) admits any lanes below 2^32 in a but needs
+                    # lanes below 1.25p in b: pass at most one unreduced sum,
+                    # as the first factor. The product is commutative.
+                    pending=[value&0xf0000000==0 and value in lazy for value in args]
+                    if pending[0]:a=raw_ref(args[0])
+                    elif pending[1]:a,b=raw_ref(args[1]),a
                 if lazy_mode and op==23:a=raw_ref(args[0])
                 expr = {4:f'plus({a},{b})',5:f'minus({a},{b})',6:f'times({a},{b})',
                         20:f'addmod({a},{b},{P})',21:f'addmod({a},sub({P},{b}),{P})',
                         22:f'mulmod({a},{b},{P})',23:f'scale({a},{b})'}[op]
                 if lazy_mode and op in (4,5):
-                    expr=f'add({a},{b})' if op==4 else f'sub(add({a},0x7f0000017f0000017f0000017f000001),{b})'
-                if i in matrix_plan:
-                    index,side,first=matrix_plan[i];at=matrix_start+160*index
-                    if first:code.append(f'prepareMatrix({ref(args[side])},{at})')
-                    expr=f'matrixTimes({ref(args[1-side])},{at})'
+                    # Canonical operands: sums and differences stay below 2p
+                    # per lane; a base value occupies lane 0 in both forms.
+                    expr=f'add({a},{b})' if op==4 else f'sub(add({a},0x7f00000100000fe00000200001fc00000400003f800000800007f000001),{b})'
                 code.append(f'mstore({dest},{expr})')
                 if lazy_mode and op in (4,5):lazy.add(dst)
                 else:lazy.discard(dst)
@@ -2166,8 +2083,12 @@ class Compiler:
                 code.append(f'mstore({dest},{value})')
                 lazy.discard(dst)
             elif op == 8:
-                code.append(f'eqCheck({self.pcs[i]},{ref(args[0])},{ref(args[1])})')
+                kinds={kind(value,i) for value in args}
+                assert 'H' not in kinds or kinds=={'H'},'hash compared with a field'
+                code.append(f'eqCheck{"E" if "E" in kinds else ""}({self.pcs[i]},{ref(args[0])},{ref(args[1])})')
             elif op in (10,11,12):
+                # A hash is absorbed as its raw word: never a converted extension.
+                if op==12:assert kind(args[0],i)!='E','extension absorbed as a hash'
                 v = ref(args[0])
                 tag=args[0]&0xf0000000
                 if (op,tag) in ((10,0x40000000),(11,0x20000000)):
@@ -2176,7 +2097,7 @@ class Compiler:
                     # decode/re-encode and repeated canonicality checks. `ref`
                     # above still validates all approved offsets at build time.
                     at=self.packet+38+4*(args[0]&0x0fffffff)
-                    code.append(f'append(calldataload({at}),{4 if op==10 else 16})')
+                    code.append(f'append(calldataload({at}),{4 if op==10 else 20})')
                 else:
                     code.append({10:f'observeF({v})',11:f'observeE({v})',12:f'append({v},32)'}[op])
             elif op == 13:
@@ -2191,6 +2112,7 @@ class Compiler:
                 lazy.discard(dst)
             elif op == 16:
                 assert dst+7 < self.registers
+                assert kind(args[0],i)!='E','extension seeded as a hash'
                 domain = b'ziren-keccak-root-felts-v1'
                 code += [f'mstore(0,{hex(int.from_bytes(domain.ljust(32,bytes(1)),"big"))})',
                          f'mstore({len(domain)},{ref(args[0])})',f'mstore(0,keccak256(0,{len(domain)+32}))']
@@ -2228,6 +2150,8 @@ class Compiler:
         code.append(f'let response := mload(0x40)\nmcopy(response,{t},288)')
         for j,value in enumerate(written):
             canonical=ref(value)
+            # Extension results return to the root in the packed encoding.
+            if kind(value,end)=='E':canonical='compress('+canonical+')'
             if dense:
                 code.append(f'mstore(add(response,{288+32*j}),{canonical})')
             else:
@@ -2237,11 +2161,6 @@ class Compiler:
         if any('reducePacked(' in line for line in code):
             assert lazy_mode
             assert 2*P-1+((1<<31)-P)<1<<32
-            assert 64*P*P*1024<1<<128
-            functions+='''\nfunction reducePacked(value)->out {
-                let flags:=and(add(value,0x00ffffff00ffffff00ffffff00ffffff),0x80000000800000008000000080000000)
-                out:=sub(value,mul(shr(31,flags),0x7f000001))
-            }\n'''
         spans=getattr(self,'stack_register_spans',None)
         if getattr(self,'stack_registers',False) and (spans is None or any(lo<=start and end<=hi for lo,hi in spans)):
             resident=set();at=start
@@ -2254,8 +2173,6 @@ class Compiler:
                     at+=2*loop[0]
                 else:at+=1
             code=stack_register_code(code,slots,resident)
-        if any('wideTimes(' in line for line in code):functions+=wide_dot_helpers()
-        if matrix_factors:functions+='\n'+matrix_helpers(getattr(self,'matrix_left_only',False))+'\n'
         if branchless:functions=branchless_product_helpers(functions)
         data = f'data "poseidon" hex"{poseidons[0][-1]}"' if poseidons and not fast_poseidon else ''
         return f'''object "{name}" {{
@@ -2264,12 +2181,20 @@ class Compiler:
         }}'''
 
 
+# Small constructor-created arithmetic modules run their loops thousands of
+# times per proof: optimize them for execution cost.
+MODULE_RUNS=10000
+
+
 def compiler_input(source,name,optimizer,runs=1):
     inp = {'language':'Yul','sources':{name+'.yul':{'content':source}},
            'settings':{'optimizer':{'enabled':True,'runs':runs,'details':{'yulDetails':{'optimizerSteps':'u','stackAllocation':True}}},'evmVersion':'prague',
                        'outputSelection':{'*':{'*':['evm.bytecode.object','evm.deployedBytecode.object']}}}}
     if optimizer=='full':
-        inp['settings']['optimizer'].pop('details')
+        # Keep the default optimizer but emit every literal as one PUSH: the
+        # size-oriented constant rewriting costs several steps per use of the
+        # wide-arithmetic masks and modulus.
+        inp['settings']['optimizer']['details']={'constantOptimizer':False}
     elif optimizer=='compact':
         # Documented solc 0.8.30 sequence, retaining function boundaries.
         # https://docs.soliditylang.org/en/v0.8.30/internals/optimizer.html#selecting-optimizations
@@ -2322,28 +2247,21 @@ def main():
     ap.add_argument('--stack-register-spans',type=Path,help='trusted JSON instruction intervals selecting register promotion; inherited from a frozen/reused plan when omitted')
     ap.add_argument('--isolate-public-hash',action='store_true',help='put the original public-value hash instruction in its own code-pinned kernel')
     ap.add_argument('--compact-public-bindings',action='store_true',help='use minimal optimization for isolated non-arithmetic binding kernels')
-    ap.add_argument('--tower-mulmod',action='store_true',help='exact radix-128 quadratic-tower multiplication using EVM MULMOD')
     ap.add_argument('--batch-inverse',action='store_true',help='batch independent proof-input inversions inside each kernel')
     ap.add_argument('--assertion-facts',action='store_true',help='specialize arithmetic using prior checked equalities; keep every assertion')
-    ap.add_argument('--proof-cache',action='store_true',help='decode reusable E4 wire operands once in a private entrypoint cache')
+    ap.add_argument('--proof-cache',action='store_true',help='decode reusable E5 wire operands once in a private entrypoint cache')
     ap.add_argument('--bulk-observe',action='store_true',help='absorb contiguous proof observations together; preserve 100-byte sponge folds')
     ap.add_argument('--dead-arithmetic',action='store_true',help='omit pure computations that feed no remaining assertion, transcript or WHIR input')
     ap.add_argument('--closing-module',action='store_true',help='evaluate the complete closing identity in one code-pinned auxiliary math contract')
-    ap.add_argument('--fast-sample',action='store_true',help='sample E4 limbs in rejection-safe chunks with exact original word consumption')
+    ap.add_argument('--fast-sample',action='store_true',help='sample E5 limbs in rejection-safe chunks with exact original word consumption')
     ap.add_argument('--inplace-tail',action='store_true',help='reserve private ABI headroom and call the pinned WHIR tail without copying the context')
     ap.add_argument('--entry-runs',type=int,default=1,help='independent entrypoint optimizer runs (default 1)')
     ap.add_argument('--whir-runs',type=int,default=1,help='independent WHIR optimizer runs; exact runtime must fit EIP-170')
     ap.add_argument('--closing-runs',type=int,default=1,help='independent closing-math optimizer runs')
     ap.add_argument('--calldata-tail',action='store_true',help='decode the WHIR context directly from calldata, retaining bounded full leaf/path checks')
-    ap.add_argument('--fused-dot',action='store_true',help='delay field reductions across independent affine E4 dot terms')
-    ap.add_argument('--matrix-cache',action='store_true',help='cache scalar multiplication matrices for hot E4 multiplicand versions')
-    ap.add_argument('--matrix-min-uses',type=int,default=8,help='minimum per-kernel reuse for a prepared E4 matrix (default 8)')
-    ap.add_argument('--matrix-left-only',action='store_true',help='use the matrix for every right factor, retaining only the left zero/one shortcut')
     ap.add_argument('--fast-whir-transcript',action='store_true',help='use compact exact WHIR transcript kernels; keep an independent original reference')
     ap.add_argument('--offload-queries',action='store_true',help='batch authenticated query arithmetic in the pinned on-chain math module')
-    ap.add_argument('--matrix-query-folds',action='store_true',help='reuse checked coordinate multiplication matrices across query folds')
-    ap.add_argument('--stream-query-folds',action='store_true',help='fold checked query calldata directly into one reusable half-row')
-    ap.add_argument('--tensor-query-folds',action='store_true',help='reuse exact multilinear basis and accumulate checked query dots with paired direct decoding')
+    ap.add_argument('--wide-query-folds',action='store_true',help='fold checked query rows in the wide extension encoding with one conversion per element')
     ap.add_argument('--assembly-initial',action='store_true',help='use checked pointer loops around the original initial query dot product')
     ap.add_argument('--transpose-initial-fold',action='store_true',help='transpose initial weights into bounded four-term scalar dots with explicit term counts')
     ap.add_argument('--assembly-closing',action='store_true',help='use pointer loops for paired closing factors and owned MLE rows')
@@ -2357,13 +2275,12 @@ def main():
     ap.add_argument('--lazy-linear-spans',type=Path,help='trusted JSON operation intervals eligible for bounded linear deferral; inherited from a plan when omitted')
     ap.add_argument('--lazy-linear-products',action='store_true',help='keep one bounded unreduced linear layer in private registers and canonicalize strict uses/returns')
     ap.add_argument('--derived-query-inputs',action='store_true',help='reuse canonicality of query parameters derived by the pinned WHIR transcript and arithmetic')
-    ap.add_argument('--packed-canonical',action='store_true',help='check the exact four packed extension lane bounds and upper-half bound in parallel')
+    ap.add_argument('--packed-canonical',action='store_true',help='check the exact five packed extension lane bounds and upper-bits bound in parallel')
     ap.add_argument('--offload-proof-cache',action='store_true',help='prepare approved cache ranges in a constructor-created pinned native module using staged owned packet space')
     ap.add_argument('--direct-updates',action='store_true',help='apply bounded kernel return frames directly from returndata without a response array')
     ap.add_argument('--contiguous-results',action='store_true',help='return dense register values and copy approved contiguous runs into fixed root destinations')
     ap.add_argument('--calldata-closing',action='store_true',help='reuse same-contract prepared closing requests and evaluate four bounded Horner steps per reduction')
     ap.add_argument('--native-closing-driver',action='store_true',help='constructor-create a code-pinned native closing driver with canonical ABI and a 32-coefficient Horner fast path')
-    ap.add_argument('--vector-proof-cache',action='store_true',help='transpose eight independent cache words together; retain exact bounded scalar tails')
     ap.add_argument('--branchless-products',action='store_true',help='use complete canonical product formulas even for runtime zero and one')
     ap.add_argument('--identity-branch-spans',type=Path,help='trusted operation intervals retaining zero/one product fast paths; cannot select a linear-deferral kernel')
     ap.add_argument('--aot-whir-tail',action='store_true',help='replace the Solidity PCS tail by a generated straight-line Yul tail with identical checks')
@@ -2374,7 +2291,6 @@ def main():
     if a.stack_register_spans and not a.stack_registers:ap.error('stack-register-spans requires stack-registers')
     if a.lazy_linear_spans and not a.lazy_linear_products:ap.error('lazy-linear-spans requires lazy-linear-products')
     if a.identity_branch_spans and not a.branchless_products:ap.error('identity-branch-spans requires branchless-products elsewhere')
-    if a.identity_branch_spans and not a.tower_mulmod:ap.error('identity-branch-spans requires tower-mulmod')
     if a.out.resolve().is_relative_to(ROOT.parents[1]):
         ap.error('generated artifacts must be outside the source repository')
     if not 1 <= a.chunk_ops <= 1024 or not 1 <= a.jobs <= 16:
@@ -2386,7 +2302,6 @@ def main():
     if not 1 <= a.entry_runs <= 1_000_000:ap.error('entry-runs 1..1000000')
     if not 1 <= a.whir_runs <= 1_000_000:ap.error('whir-runs 1..1000000')
     if not 1 <= a.closing_runs <= 1_000_000:ap.error('closing-runs 1..1000000')
-    if not 2 <= a.matrix_min_uses <= 1024:ap.error('matrix-min-uses 2..1024')
     a.out.mkdir(parents=True,exist_ok=True)
     if a.path_views is None:
         saved_plan=a.out/'native.json' if a.reuse_kernels else a.plan
@@ -2400,24 +2315,21 @@ def main():
     if a.calldata_tail:assert a.closing_module,'calldata tail requires the packed closing-module path'
     if a.fast_whir_transcript:assert a.fused_base,'fast WHIR transcript requires the independent packed/reference build'
     if a.offload_queries:assert a.calldata_tail,'query offload requires the bounded packed calldata decoder'
-    if a.matrix_query_folds:assert a.offload_queries,'matrix query folds require the pinned query module'
-    if a.stream_query_folds:assert a.matrix_query_folds,'stream query folds require prepared coordinate matrices'
-    if a.tensor_query_folds:assert a.stream_query_folds,'tensor query folds require the checked streaming query path'
+    if a.wide_query_folds:assert a.offload_queries,'wide query folds require the pinned query module'
     if a.assembly_initial:assert a.offload_queries,'assembly initial fold requires the pinned query module'
     if a.transpose_initial_fold:assert a.assembly_initial,'transposed initial fold requires the checked initial query module'
-    if a.assembly_closing:assert a.closing_module and a.tower_mulmod,'assembly closing requires the native closing module and canonical tower arithmetic'
+    if a.assembly_closing:assert a.closing_module,'assembly closing requires the native closing module'
     if a.validated_leaf_fields:assert a.offload_queries and a.calldata_tail,'validated leaf fields require the approved fixed calldata decoder and complete entry'
     if a.canonical_query_inputs:assert a.validated_leaf_fields,'canonical query inputs require global entry validation of the approved leaf ranges'
     if a.fixed_whir_profile:assert a.canonical_query_inputs,'fixed WHIR profile requires the complete-entry canonicality and fixed decoder path'
     if a.merkle_unroll!=1:assert a.path_views,'Merkle unrolling requires the bounded full-word path walker'
-    if a.lazy_linear_products:assert a.tower_mulmod and a.branchless_products,'lazy linear products require the full canonical tower kernel'
+    if a.lazy_linear_products:assert a.branchless_products,'lazy linear products require the complete product formula'
     if a.derived_query_inputs:assert a.fixed_whir_profile,'derived query inputs require the approved fixed WHIR caller'
     if a.base_power_window:assert a.fixed_whir_profile,'base power windows require the approved fixed WHIR profile'
     if a.shared_power_table:assert a.base_power_window,'shared power table requires fixed-domain windowed exponentiation'
     if a.offload_proof_cache:assert a.proof_cache and a.closing_module and a.inplace_tail,'cache offload requires the proof cache, pinned module and owned context'
     if a.calldata_closing:assert a.closing_module and a.assembly_closing,'calldata closing requires the packed pinned closing module'
     if a.native_closing_driver:assert a.calldata_closing,'native closing driver requires the checked paired-factor and Horner cores'
-    if a.vector_proof_cache:assert a.offload_proof_cache,'vector proof cache requires the constructor-created cache module'
     if a.contiguous_results:assert a.direct_updates,'contiguous results require direct updates'
     context_abi='dense-register-results-v2' if a.contiguous_results else 'sparse-register-updates-v1'
     cache=a.out/'compiler-cache';cache.mkdir(exist_ok=True)
@@ -2426,14 +2338,11 @@ def main():
     if a.assertion_facts:c.specialize_assertions()
     if a.dead_arithmetic:c.eliminate_dead_arithmetic()
     if a.proof_cache:c.prepare_proof_cache()
-    c.fast_poseidon=a.fast_poseidon;c.batch_inverse=a.batch_inverse;c.tower_mulmod=a.tower_mulmod
+    c.fast_poseidon=a.fast_poseidon;c.batch_inverse=a.batch_inverse
     c.bulk_observe=a.bulk_observe
     c.fast_sample=a.fast_sample
     c.inplace_tail=a.inplace_tail
     c.calldata_tail=a.calldata_tail
-    c.fused_dot=a.fused_dot
-    c.matrix_cache=a.matrix_cache;c.matrix_min_uses=a.matrix_min_uses
-    c.matrix_left_only=a.matrix_left_only
     c.offload_queries=a.offload_queries
     c.branchless_products=a.branchless_products
     c.lazy_linear_products=a.lazy_linear_products
@@ -2575,7 +2484,7 @@ def main():
         text=p.read_text()
         if p.name=='NativeTerminalVerifier.sol' and a.offload_proof_cache:text=text.replace('internal pure virtual returns (bytes memory);','internal view virtual returns (bytes memory);',1)
         if p.name=='NativeTerminalVerifier.sol' and a.direct_updates:text=direct_register_updates(text)
-        if p.name=='KoalaBear.sol':text=native_field_library(text,a.tower_mulmod)
+        if p.name=='KoalaBear.sol':text=native_field_library(text)
         if p.name=='KoalaBear.sol' and a.packed_canonical:text=packed_canonical_library(text)
         if p.name=='KoalaBear.sol' and a.assembly_closing:text=assembly_mle_library(text)
         if p.name=='NativeClosingMath.sol' and a.assembly_closing:text=assembly_closing_math(text)
@@ -2583,7 +2492,7 @@ def main():
         if p.name=='NativeClosingEvaluator.sol' and a.native_closing_driver:
             closing_source=native_closing_source(text)
             (a.out/'NativeClosingDriver.yul').write_text(closing_source)
-            closing_driver=compile_yul(a.solc,closing_source,'NativeClosingDriver',cache,'minimal',a.compile_timeout,a.fresh,1)
+            closing_driver=compile_yul(a.solc,closing_source,'NativeClosingDriver',cache,'full',a.compile_timeout or 120,a.fresh,MODULE_RUNS)
             assert len(bytes.fromhex(closing_driver['runtime']))<=MAX_CODE
             assert len(bytes.fromhex(closing_driver['bytecode']))<=49152
             (a.out/'native-closing-artifact.json').write_text(json.dumps(closing_driver)+'\n')
@@ -2595,9 +2504,7 @@ def main():
         if p.name=='KeccakTranscript.sol' and a.fast_whir_transcript:text=native_transcript(text)
         if p.name=='NativeWhirMath.sol' and a.transpose_initial_fold:text=transposed_initial_math(text)
         if p.name=='NativeWhirMath.sol' and a.calldata_tail:text=calldata_whir_math(text)
-        if p.name=='NativeQueryEvaluator.sol' and a.matrix_query_folds:text=matrix_query_evaluator(text)
-        if p.name=='NativeQueryEvaluator.sol' and a.stream_query_folds:text=stream_query_evaluator(text)
-        if p.name=='NativeQueryEvaluator.sol' and a.tensor_query_folds:text=tensor_query_evaluator(text)
+        if p.name=='NativeQueryEvaluator.sol' and a.wide_query_folds:text=wide_query_evaluator(text)
         if p.name=='NativeQueryEvaluator.sol' and a.assembly_initial:text=assembly_initial_query_evaluator(text,a.transpose_initial_fold)
         if p.name=='NativeQueryEvaluator.sol' and a.canonical_query_inputs:text=canonical_query_evaluator(text)
         if p.name=='NativeQueryEvaluator.sol' and a.derived_query_inputs:text=derived_query_inputs(text)
@@ -2646,14 +2553,15 @@ def main():
                                         result_registers=[r['write_registers'] for r in kernels]))
     if a.offload_proof_cache:
         cache_source=proof_cache_module_source(c)
-        if a.vector_proof_cache:cache_source=vectorize_proof_cache(cache_source)
         (a.out/'ProofCacheModule.yul').write_text(cache_source)
-        cache_module=compile_yul(a.solc,cache_source,'ProofCacheModule',cache,'minimal',a.compile_timeout,a.fresh,1)
+        cache_module=compile_yul(a.solc,cache_source,'ProofCacheModule',cache,'full',a.compile_timeout or 120,a.fresh,MODULE_RUNS)
         assert len(bytes.fromhex(cache_module['runtime']))<=MAX_CODE
         (a.out/'proof-cache-artifact.json').write_text(json.dumps(cache_module)+'\n')
         entry=offload_cache_entry(entry,c,cache_module)
     (src/'CompiledWhirVerifier.sol').write_text(tail)
-    whir_artifact=compile_contract_artifact(a.solc,src,'src/CompiledWhirVerifier.sol','CompiledWhirVerifier',a.whir_runs)
+    # The generated Yul tail below replaces this Solidity tail when selected;
+    # it is then compiled only as a check of the generated sources.
+    whir_artifact=compile_contract_artifact(a.solc,src,'src/CompiledWhirVerifier.sol','CompiledWhirVerifier',a.whir_runs,not a.aot_whir_tail)
     runtime=bytes.fromhex(whir_artifact['deployedBytecode']['object'])
     whir_creation=bytes.fromhex(whir_artifact['bytecode']['object'])
     (a.out/'whir-artifact.json').write_text(json.dumps(whir_artifact)+'\n')
@@ -2666,7 +2574,7 @@ def main():
         assert all((a.offload_queries,a.closing_module,a.calldata_tail,a.inplace_tail,a.fixed_whir_profile,
                     a.native_closing_driver,a.fast_sample,a.validated_leaf_fields,a.canonical_query_inputs)),\
             'the AOT WHIR tail mirrors the offloaded, fixed-profile calldata tail'
-        aot=aot_whir_source(c,helpers(0,False,None,a.tower_mulmod,a.bulk_observe,a.fast_sample),256,*parse(c.tail),c.closing_module_hash)
+        aot=aot_whir_source(c,helpers(0,False,None,a.bulk_observe,a.fast_sample),256,*parse(c.tail),c.closing_module_hash)
         (a.out/'CompiledWhirVerifier.yul').write_text(aot)
         built=compile_yul(a.solc,aot,'CompiledWhirVerifier',cache,a.aot_whir_optimizer,a.compile_timeout or 600,a.fresh,a.aot_whir_runs)
         assert len(bytes.fromhex(built['runtime']))<=MAX_CODE,'AOT WHIR runtime exceeds EIP-170'
@@ -2704,7 +2612,7 @@ def main():
             'aot_whir_tail':a.aot_whir_tail,
             'merkle_path_views':a.path_views,
             'fused_base':a.fused_base,
-            'fast_poseidon':a.fast_poseidon,'poseidon_linear_backend':'packed-circulant-deferred-v1' if a.fast_poseidon else None,'batch_inverse':a.batch_inverse,'tower_mulmod':a.tower_mulmod,
+            'fast_poseidon':a.fast_poseidon,'poseidon_linear_backend':'packed-circulant-deferred-v1' if a.fast_poseidon else None,'batch_inverse':a.batch_inverse,'field_multiplication':'kronecker-radix51-mulmod-v1',
             'loop_partial_rounds':a.loop_partial_rounds,
             'tracked_partial_sum':a.tracked_partial_sum,
             'stack_registers':a.stack_registers,
@@ -2718,13 +2626,9 @@ def main():
             'fast_sample':a.fast_sample,
             'inplace_tail':a.inplace_tail,
             'calldata_tail':a.calldata_tail,
-            'fused_dot':a.fused_dot,
-            'matrix_cache':a.matrix_cache,'matrix_min_uses':a.matrix_min_uses if a.matrix_cache else None,
-            'matrix_left_only':a.matrix_left_only,
             'fast_whir_transcript':a.fast_whir_transcript,
             'offload_queries':a.offload_queries,
-            'matrix_query_folds':a.matrix_query_folds,
-            'stream_query_folds':a.stream_query_folds,'tensor_query_folds':a.tensor_query_folds,
+            'wide_query_folds':a.wide_query_folds,
             'assembly_initial':a.assembly_initial,'transpose_initial_fold':a.transpose_initial_fold,
             'assembly_closing':a.assembly_closing,
             'validated_leaf_fields':a.validated_leaf_fields,
@@ -2736,7 +2640,6 @@ def main():
             'zero_run_fields':a.zero_run_fields,
             'calldata_closing':a.calldata_closing,
             'native_closing_driver':a.native_closing_driver,
-            'vector_proof_cache':a.vector_proof_cache,
             'direct_updates':a.direct_updates,
             'offload_proof_cache':a.offload_proof_cache,
             'packed_canonical':a.packed_canonical,
@@ -2760,7 +2663,6 @@ def main():
     if not a.zero_run_fields:report.pop('zero_run_fields')
     if not a.calldata_closing:report.pop('calldata_closing')
     if not a.native_closing_driver:report.pop('native_closing_driver')
-    if not a.vector_proof_cache:report.pop('vector_proof_cache')
     if not a.direct_updates:report.pop('direct_updates')
     if not a.offload_proof_cache:report.pop('offload_proof_cache')
     if not a.packed_canonical:report.pop('packed_canonical')
@@ -2768,14 +2670,17 @@ def main():
     if not a.lazy_linear_products:report.pop('lazy_linear_products')
     if a.lazy_linear_products and lazy_spans is not None:report['lazy_linear_spans']=lazy_spans
     if a.offload_proof_cache:
-        report['proof_cache_module']={'runtime_bytes':len(bytes.fromhex(cache_module['runtime'])),'runtime_hash':'0x'+kh(bytes.fromhex(cache_module['runtime'])).hex(),'embedded_creation':True,'optimizer':'minimal','optimizer_runs':1}
+        report['proof_cache_module']={'runtime_bytes':len(bytes.fromhex(cache_module['runtime'])),'runtime_hash':'0x'+kh(bytes.fromhex(cache_module['runtime'])).hex(),'embedded_creation':True,'optimizer':'full','optimizer_runs':MODULE_RUNS}
     if a.native_closing_driver:
         report['native_closing_module']={'runtime_bytes':len(bytes.fromhex(closing_driver['runtime'])),'runtime_hash':'0x'+kh(bytes.fromhex(closing_driver['runtime'])).hex(),
-            'creation_hash':'0x'+kh(bytes.fromhex(closing_driver['bytecode'])).hex(),'embedded_creation':True,'optimizer':'minimal','optimizer_runs':1,
-            'abi':'canonical-evaluate-arrays-v1','horner_fast_path_coefficients':32,'maximum_total_dimensions':24}
+            'creation_hash':'0x'+kh(bytes.fromhex(closing_driver['bytecode'])).hex(),'embedded_creation':True,'optimizer':'full','optimizer_runs':MODULE_RUNS,
+            'abi':'canonical-evaluate-arrays-v1','horner_steps_per_reduction':4,'maximum_total_dimensions':24}
     (a.out/'native.json').write_text(json.dumps(report,indent=2)+'\n')
     config=(ROOT/'foundry.toml').read_text().replace('optimizer_runs = 200','optimizer_runs = 1').replace('fs_permissions = []',
         'fs_permissions = [{ access = "read", path = '+json.dumps(str(a.fixtures.resolve()))+' }, { access = "read", path = '+json.dumps(str(a.out.resolve()))+' }]')
+    # The build lives outside the repository: bind the gateway library by
+    # its absolute location.
+    config=config.replace('../lib/zkm-contracts',str(ROOT.parent/'lib'/'zkm-contracts'))
     (a.out/'foundry.toml').write_text(config)
     summary={k:v for k,v in report.items() if k not in ('kernels','proof_cache_indices')}
     summary['proof_cache_operands']=len(getattr(c,'proof_cache_indices',[]))

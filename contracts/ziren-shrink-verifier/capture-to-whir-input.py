@@ -3,7 +3,7 @@
 
 The capture is written by the export-only hook in `zkm-pcs` (`ZIREN_WHIR_EXPORT_DIR`).
 Field elements are KoalaBear values serialized as Montgomery residues, and
-extension elements are four-coefficient lists (basis X^4-3, low coefficient
+extension elements are five-coefficient lists (basis X^5+X^2-1, low coefficient
 first). The output holds canonical values, and each extension element is one
 integer with its coefficients in 32-bit lanes, low lane first, as the Solidity
 harness reads them.
@@ -28,10 +28,10 @@ def base(v):
 
 
 def ext(v):
-    # Extension elements serialize as {"_phantom": ..., "value": [c0, c1, c2, c3]}.
+    # Extension elements serialize as {"_phantom": ..., "value": [c0, c1, c2, c3, c4]}.
     if isinstance(v, dict):
         v = v["value"]
-    assert isinstance(v, list) and len(v) == 4, f"extension element is {v!r}"
+    assert isinstance(v, list) and len(v) == 5, f"extension element is {v!r}"
     return sum(base(c) << (32 * i) for i, c in enumerate(v))
 
 

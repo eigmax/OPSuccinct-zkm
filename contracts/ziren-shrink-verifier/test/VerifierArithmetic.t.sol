@@ -9,20 +9,20 @@ contract ArithmeticHarness {
         pure
         returns (uint256 next, uint256[] memory result)
     {
-        return (A.run(program, packet, regs, 0, 4, 1), regs);
+        return (A.run(program, packet, regs, 0, 5, 1), regs);
     }
 }
 
 contract VerifierArithmeticTest {
-    function normal(uint128 x) private pure returns (uint256 out) {
-        for (uint256 i; i < 4; ++i) {
+    function normal(uint160 x) private pure returns (uint256 out) {
+        for (uint256 i; i < 5; ++i) {
             out |= (uint256(uint32(x >> (32 * i))) % F.P) << (32 * i);
         }
     }
 
     function packet(uint256 a, bytes32 hash) private pure returns (bytes memory out) {
         out = new bytes(38);
-        for (uint256 i; i < 16; ++i) {
+        for (uint256 i; i < 20; ++i) {
             out = bytes.concat(out, bytes1(uint8(a >> (8 * i))));
         }
         out = bytes.concat(out, hash);
@@ -32,7 +32,7 @@ contract VerifierArithmeticTest {
         return abi.encodePacked(op, dst, a, b);
     }
 
-    function testFuzzArithmeticAndRegisterReuse(uint128 aa, uint128 bb, uint32 scalar) public pure {
+    function testFuzzArithmeticAndRegisterReuse(uint160 aa, uint160 bb, uint32 scalar) public pure {
         uint256 a = normal(aa);
         uint256 b = normal(bb);
         uint32 s = uint32(uint256(scalar) % F.P);
@@ -53,9 +53,28 @@ contract VerifierArithmeticTest {
             abi.encodePacked(uint8(8), uint32(0x10000000), uint32(4)),
             hex"ff"
         );
-        require(A.run(program, packet(a, hash), regs, 0, 4, 1) == program.length - 1, "arithmetic PC");
+        require(A.run(program, packet(a, hash), regs, 0, 5, 1) == program.length - 1, "arithmetic PC");
         require(regs[0] == mulmod(uint32(a), s, F.P) && regs[1] == b && regs[2] == b, "scalar/register mismatch");
         require(regs[3] == F.mul(F.mul(a, b), s), "extension arithmetic mismatch");
+    }
+
+    /// The quintic field itself: the reduction X^5 = 1 - X^2, the field laws
+    /// and fixed products/inverses computed by the independent Python model.
+    function testFuzzExtensionFieldLaws(uint160 aa, uint160 bb, uint160 cc) public pure {
+        uint256 a = normal(aa);
+        uint256 b = normal(bb);
+        uint256 c = normal(cc);
+        uint256 x = 1 << 32;
+        require(F.mul(F.mul(F.mul(x, x), F.mul(x, x)), x) == F.sub(1, F.mul(x, x)), "basis");
+        require(F.canonical(F.mul(a, b)) && F.mul(a, b) == F.mul(b, a), "commutative");
+        require(F.mul(F.mul(a, b), c) == F.mul(a, F.mul(b, c)), "associative");
+        require(F.mul(a, F.add(b, c)) == F.add(F.mul(a, b), F.mul(a, c)), "distributive");
+        require(F.mul(a, F.sub(b, c)) == F.sub(F.mul(a, b), F.mul(a, c)), "distributive over sub");
+        if (a != 0) require(F.mul(a, F.inv(a)) == 1 && F.canonical(F.inv(a)), "inverse");
+        uint256 u = 0x006fedcba9000000010badcafe7f00000012345678;
+        uint256 v = 0x003c3c3c3c7f00000051234567000000027effffff;
+        require(F.mul(u, v) == 0x0042c301875889c96e7bfec91152dfe50270af212d, "model product");
+        require(F.inv(u) == 0x0045ec74bc54f287555de7987115c6cee33496224c, "model inverse");
     }
 
     function testRejectInvalidArithmeticOperands() public {
@@ -64,7 +83,7 @@ contract VerifierArithmeticTest {
         bytes memory data = packet(0, bytes32(0));
         bytes[6] memory bad = [
             binary(4, 0, 0x20000001, 0),
-            binary(4, 0, 0x40000004, 0),
+            binary(4, 0, 0x40000005, 0),
             binary(4, 0, 0x10000001, 0),
             binary(4, 0, 5, 0),
             binary(4, 5, 0, 0),

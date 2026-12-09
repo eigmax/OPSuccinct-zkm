@@ -25,27 +25,27 @@ Deployment can span transactions. Each proof verification supplies the complete
 packet in one transaction; partial upload or intermediate verification state is
 not part of this design.
 
-Measured on 2026-11-05 for a complete shrink proof (206,726-byte raw packet) on a
+Measured on 2026-12-09 for a complete shrink proof (256,030-byte raw packet) on a
 local Osaka Anvil node that enforces the 16,777,216-gas transaction cap:
 
 | Cost | Gas |
 | --- | --- |
-| Verification transaction | 13,751,027 |
-| of which calldata (207 KB packet) | 3,173,300 |
-| Deployment, all modules | 144,547,906 |
+| Verification transaction | 16,018,083 |
+| of which calldata (256 KB packet) | 3,938,140 |
+| Deployment, all modules | 147,627,122 |
 
-The same build and proof forked from Sepolia (block 12066266, public RPC) give
-identical gas figures.
+The transaction leaves 759,133 gas below the cap. These figures have not been
+repeated on a public-network fork.
 
 With the lossless field zero-run and full-hash dictionary transport
-(`measure.py --zero-runs`, same build and proof), the packet shrinks to 182,190
+(`measure.py --zero-runs`, same build and proof), the packet shrinks to 219,286
 bytes and the verification transaction is cheaper; deployment is unchanged:
 
 | Cost | Gas |
 | --- | --- |
-| Verification transaction | 13,628,720 |
-| of which calldata (182 KB packet) | 2,845,696 |
-| Deployment, all modules | 144,547,906 |
+| Verification transaction | 15,817,400 |
+| of which calldata (219 KB packet) | 3,433,032 |
+| Deployment, all modules | 147,627,122 |
 
 The measurements above call the terminal's `verify` directly. On chain, Metis
 settlement (`L1Settlement.acceptRange`) reaches it through `ZKMVerifierGateway` and
@@ -186,6 +186,13 @@ build choices recorded in the external build plan. Optional tuning applies to
 one symbolic program. Lazy linear lanes remain bounded below `2*p`, and strict
 uses/exported results reduce canonically. Identity-branch intervals cannot select
 a lazy-linear kernel. The compiler checks range order, bounds and prerequisites.
+
+Kernels and the generated tail hold a quintic extension element with coefficient
+`i` at bit `51*i` of one word and multiply two of them with two `MULMOD`s modulo
+`2^255 + 2^102 - 1`, which folds `X^5 = 1 - X^2` into the integer product.
+Registers cross kernel boundaries in the packed 32-bit form, and the proof
+cache holds one 32-byte word per operand. The first factor may have coefficients
+up to `2^32`; the second must be below `1.25*p`.
 
 A frozen external `native.json` records kernel boundaries, options and tuning.
 Reconstruction must match the approved sources/bytecode. Approving a new build

@@ -241,10 +241,10 @@ terminal and commits the root digest, covering the application key, the
 committed-value digest, the exit code and the recursion root. The rollup calls
 the verifier through `verify(bytes proofPacket, bytes32 expectedOutputDigest)`.
 
-The recorded verification transaction used **13,668,039 gas**, including its
-182 KB packet's 2,834,640 calldata gas, for an Ethereum-block guest on a local
-Osaka node enforcing the 16,777,216-gas transaction cap. Deployment of all
-modules used 141,599,268 gas. Proof geometry does not grow with the number of
+The recorded verification transaction used **15,817,400 gas**, including its
+219 KB packet's 3,433,032 calldata gas, for a small test guest proven with
+Ziren 2.1, on a local Osaka node enforcing the 16,777,216-gas transaction cap.
+Deployment of all modules used 147,627,122 gas. Proof geometry does not grow with the number of
 batches for a fixed shrink profile; rerun the measurement for every approved
 build and the real Metis guest.
 
@@ -375,31 +375,31 @@ bidding less must not silently stop publication.
 ### Proof-verification budget
 
 The recorded [verifier measurement](../contracts/ziren-shrink-verifier/README.md)
-uses an Ethereum-block guest, not a Metis guest:
+uses a small test guest, not a Metis guest:
 
 | Evidence | Gas | Scope |
 | --- | --- | --- |
-| Complete verifier transaction | 13,668,039 | Includes its 182 KB calldata; fixed build and packet |
+| Complete verifier transaction | 15,817,400 | Includes its 219 KB calldata; fixed build and packet |
 | Prototype finalize overhead | 117,702 | Measured with a no-op verifier, one deposit sync and a withdrawal root |
-| Sum | 13,785,741 | Estimate, not a complete transaction measurement |
-| All verifier-module deployments | 141,599,268 | One-time total across transactions |
+| Sum | 15,935,102 | Estimate, not a complete transaction measurement; 842,114 below the cap |
+| All verifier-module deployments | 147,627,122 | One-time total across transactions |
 
-Use **13.8M gas per finalization** as a scenario input. Finalize overhead does
+Use **15.9M gas per finalization** as a scenario input. Finalize overhead does
 not grow with the number of batches. For `n` finalizations per day at price `p`:
 
 ```text
-L1_verification_USD_per_day = n * 13,800,000 * p_gwei * 10^-9 * ETH_USD
+L1_verification_USD_per_day = n * 15,900,000 * p_gwei * 10^-9 * ETH_USD
 ```
 
 | Periodic scenario | Finalizations/day | At 0.25 gwei | At 1 gwei |
 | --- | --- | --- | --- |
-| Every batch | 40 | $331.20 | $1,324.80 |
-| Every 2 hours | 12 | $99.36 | $397.44 |
-| Every 6 hours | 4 | $33.12 | $132.48 |
-| Every 24 hours | 1 | $8.28 | $33.12 |
+| Every batch | 40 | $381.60 | $1,526.40 |
+| Every 2 hours | 12 | $114.48 | $457.92 |
+| Every 6 hours | 4 | $38.16 | $152.64 |
+| Every 24 hours | 1 | $9.54 | $38.16 |
 
 These exclude proving, relays and deployment. The verifier deployment costs
-about $84.96 at 0.25 gwei or $339.84 at 1 gwei; the prototype rollup and L1
+about $88.58 at 0.25 gwei or $354.31 at 1 gwei; the prototype rollup and L1
 bridge deployed for about 1.5M gas more. Charge replacement deployments when
 approving new builds, not to every proof.
 
@@ -412,8 +412,8 @@ one finalization covers every committed batch since the last one:
 | Demand scenario | Backlog | Finalizations | At 0.25 gwei | At 1 gwei |
 | --- | --- | --- | --- | --- |
 | No demand | Any | 0 | $0 | $0 |
-| Request after one day | 40 batches | 1 | $8.28 | $33.12 |
-| Request after seven days | 280 batches | 1 | $8.28 | $33.12 |
+| Request after one day | 40 batches | 1 | $9.54 | $38.16 |
+| Request after seven days | 280 batches | 1 | $9.54 | $38.16 |
 
 Under the current SCC oracle, with at most 64 batches per proof, the seven-day
 case would need at least five submissions. Proving all intervening batches remains: catch-up shifts cost to
@@ -449,17 +449,17 @@ At the assumptions above, with proving at $400/month:
 | Scenario | Commits and blobs | Verification | Proving | Total/month |
 | --- | --- | --- | --- | --- |
 | Current, assumed: publication only, no validity proofs | $300 | — | — | **$300** |
-| One blob per commit, native proof finalized daily | $45 | $248 | $400 | **$693** |
-| One blob per commit, native proof finalized weekly | $45 | $35 | $400 | **$480** |
-| Six batches per commit, native proof finalized weekly | $14 | $35 | $400 | **$449** |
+| One blob per commit, native proof finalized daily | $45 | $286 | $400 | **$731** |
+| One blob per commit, native proof finalized weekly | $45 | $41 | $400 | **$486** |
+| Six batches per commit, native proof finalized weekly | $14 | $41 | $400 | **$455** |
 | Six batches per commit, SNARK proof finalized daily | $14 | $8 to $11 | $400 | **$422 to $425** |
 
 The SNARK row assumes 300,000 to 500,000 verification gas plus the finalize
 overhead, and that wrapping fits in the proving budget; both need measurement.
 Six batches per commit delays commitment by up to about 3 hours. Proving is
-about 90% to 95% of the optimized totals, and the optimized L1 spend (about $22 to $49 a
+about 90% to 95% of the optimized totals, and the optimized L1 spend (about $22 to $55 a
 month) is well below the assumed current $300. Finalization gas scales with the
-L1 price: at 1 gwei a daily native finalization costs about $994/month, the
+L1 price: at 1 gwei a daily native finalization costs about $1,145/month, the
 SNARK terminal tens of dollars.
 
 ### Deposits and relays
@@ -478,7 +478,7 @@ implemented savings.
 | Priority | Optimization | Potential benefit | Evidence still needed |
 | --- | --- | --- | --- |
 | First | Cache range proofs, size ranges by workload, coalesce demand | Avoid duplicate proving and underfilled finalizations | Proposer, durable proof storage, demand and latency measurements |
-| First | Compare native shrink with Ziren Groth16/PLONK terminals | Reduce the dominant 13.7M-gas verification | Same Metis workload, full transaction, wrapping compute, setup assessment |
+| First | Compare native shrink with Ziren Groth16/PLONK terminals | Reduce the dominant 15.8M-gas verification | Same Metis workload, full transaction, wrapping compute, setup assessment |
 | Next | Profile guest and native verifier; transport | Lower proving cost and per-finalization gas | Representative profiles, correctness and gas comparisons |
 | Next | Tune commit tips; pack several batches per commit | Reduce publication cost | Inclusion-latency experiment and latency target |
 | Later | Share withdrawal paths; avoid checkpoints | Reduce relay and anchor overhead | Relay demand and full-path measurements |
@@ -517,7 +517,7 @@ net_saving_USD_per_finalization =
     - incremental_deployment_and_operations_per_finalization
 ```
 
-The entire 13,668,039-gas verifier transaction costs about $8.20 at 0.25 gwei,
+The entire 15,817,400-gas verifier transaction costs about $9.49 at 0.25 gwei,
 which bounds the saving. At low gas prices and infrequent finalization,
 wrapping compute can outweigh it.
 
@@ -530,8 +530,8 @@ signatures and execution before choosing guest optimizations. Ziren documents
 that preserve Metis semantics and replay differentially against the production
 node. Record trace area, shards, GPU time and memory, not only instructions.
 
-The recorded verifier transaction is 21,000 base gas, 2,834,640 calldata gas
-and 10,812,399 execution gas. Several optimizations are
+The recorded verifier transaction is 21,000 base gas, 3,433,032 calldata gas
+and 12,363,368 execution gas. Several optimizations are
 [already implemented](../contracts/ziren-shrink-verifier/README.md); profile by
 kernel, WHIR opening, hashing, field arithmetic and module calls before the
 next change. Preserve transcript challenges, hash widths and proof equations;
@@ -539,12 +539,12 @@ lowering soundness parameters is a separate security decision.
 
 ### Calldata and the transaction floor
 
-Calldata is 20.7% of the verifier transaction. A hypothetical 50% cut saves
-1,417,320 gas, about $0.85 per finalization at 0.25 gwei. Under
+Calldata is 21.7% of the verifier transaction. A hypothetical 50% cut saves
+1,716,516 gas, about $1.03 per finalization at 0.25 gwei. Under
 [EIP-7623](https://eips.ethereum.org/EIPS/eip-7623),
 `gasUsed = 21,000 + max(4*T + execution, 10*T)` with
 `T = zero_bytes + 4 * nonzero_bytes`; the recorded packet implies a
-7,107,600-gas floor, which execution optimization alone cannot go below.
+8,603,580-gas floor, which execution optimization alone cannot go below.
 
 The proof packet cannot move to a blob with its hash in calldata. The EVM reads
 only a blob's versioned hash and single-point evaluations at 50,000 gas each,

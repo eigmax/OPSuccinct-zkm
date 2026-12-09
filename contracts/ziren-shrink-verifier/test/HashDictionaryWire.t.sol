@@ -28,7 +28,7 @@ contract HashDictionaryWireTest {
 
     function fixture(bytes32 seed,uint256 fields,uint256 hashes) private pure returns(bytes memory encoded,bytes memory raw) {
         bytes memory prefix=new bytes(38+4*fields);
-        prefix[0]=0x5a;prefix[1]=0x4b;prefix[2]=0x45;prefix[3]=0x54;prefix[4]=0x01;
+        prefix[0]=0x5a;prefix[1]=0x4b;prefix[2]=0x45;prefix[3]=0x54;prefix[4]=0x02;
         for(uint256 i=6;i<prefix.length;++i) prefix[i]=bytes1(uint8(i));
         raw=bytes.concat(prefix);
         prefix[5]=0x02;

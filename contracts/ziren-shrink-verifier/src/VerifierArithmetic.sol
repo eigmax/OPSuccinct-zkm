@@ -33,21 +33,30 @@ library VerifierArithmetic {
                     default {
                         switch iszero(and(id, 0x20000000))
                         case 0 {
-                            if iszero(lt(add(index, 3), nf)) { fail(err) }
-                            let w := shr(128, mload(add(add(packetPtr, 70), mul(4, index))))
+                            // An extension operand is five consecutive LE32 fields.
+                            if iszero(lt(add(index, 4), nf)) { fail(err) }
+                            let w := mload(add(add(packetPtr, 70), mul(4, index)))
                             value := or(
-                                shl(8, and(w, 0x00ff00ff00ff00ff00ff00ff00ff00ff)),
-                                and(shr(8, w), 0x00ff00ff00ff00ff00ff00ff00ff00ff)
+                                shl(8, and(w, 0x00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff)),
+                                and(shr(8, w), 0x00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff)
                             )
                             value := or(
-                                shl(16, and(value, 0x0000ffff0000ffff0000ffff0000ffff)),
-                                and(shr(16, value), 0x0000ffff0000ffff0000ffff0000ffff)
+                                shl(16, and(value, 0x0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff)),
+                                and(shr(16, value), 0x0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff)
                             )
                             value := or(
-                                shl(32, and(value, 0x00000000ffffffff00000000ffffffff)),
-                                and(shr(32, value), 0x00000000ffffffff00000000ffffffff)
+                                shl(32, and(value, 0x00000000ffffffff00000000ffffffff00000000ffffffff00000000ffffffff)),
+                                and(shr(32, value), 0x00000000ffffffff00000000ffffffff00000000ffffffff00000000ffffffff)
                             )
-                            value := or(shl(64, and(value, 0x0000000000000000ffffffffffffffff)), shr(64, value))
+                            value := or(
+                                shl(64, and(value, 0x0000000000000000ffffffffffffffff0000000000000000ffffffffffffffff)),
+                                and(shr(64, value), 0x0000000000000000ffffffffffffffff0000000000000000ffffffffffffffff)
+                            )
+                            // The 20 wire bytes are now the low 160 bits, c0 in the low lane.
+                            value := and(
+                                or(shl(128, value), shr(128, value)),
+                                0xffffffffffffffffffffffffffffffffffffffff
+                            )
                         }
                         default {
                             switch iszero(and(id, 0x10000000))
@@ -67,11 +76,17 @@ library VerifierArithmetic {
                 let p := 0x7f000001
                 let m := 0xffffffff
                 c := or(
-                    or(mod(add(and(a, m), and(b, m)), p), shl(32, mod(add(and(shr(32, a), m), and(shr(32, b), m)), p))),
                     or(
-                        shl(64, mod(add(and(shr(64, a), m), and(shr(64, b), m)), p)),
-                        shl(96, mod(add(and(shr(96, a), m), and(shr(96, b), m)), p))
-                    )
+                        or(
+                            mod(add(and(a, m), and(b, m)), p),
+                            shl(32, mod(add(and(shr(32, a), m), and(shr(32, b), m)), p))
+                        ),
+                        or(
+                            shl(64, mod(add(and(shr(64, a), m), and(shr(64, b), m)), p)),
+                            shl(96, mod(add(and(shr(96, a), m), and(shr(96, b), m)), p))
+                        )
+                    ),
+                    shl(128, mod(add(and(shr(128, a), m), and(shr(128, b), m)), p))
                 )
             }
             function minus(a, b) -> c {
@@ -79,38 +94,71 @@ library VerifierArithmetic {
                 let m := 0xffffffff
                 c := or(
                     or(
-                        mod(sub(add(and(a, m), p), and(b, m)), p),
-                        shl(32, mod(sub(add(and(shr(32, a), m), p), and(shr(32, b), m)), p))
+                        or(
+                            mod(sub(add(and(a, m), p), and(b, m)), p),
+                            shl(32, mod(sub(add(and(shr(32, a), m), p), and(shr(32, b), m)), p))
+                        ),
+                        or(
+                            shl(64, mod(sub(add(and(shr(64, a), m), p), and(shr(64, b), m)), p)),
+                            shl(96, mod(sub(add(and(shr(96, a), m), p), and(shr(96, b), m)), p))
+                        )
                     ),
-                    or(
-                        shl(64, mod(sub(add(and(shr(64, a), m), p), and(shr(64, b), m)), p)),
-                        shl(96, mod(sub(add(and(shr(96, a), m), p), and(shr(96, b), m)), p))
-                    )
+                    shl(128, mod(sub(add(and(shr(128, a), m), p), and(shr(128, b), m)), p))
                 )
             }
+            // Same product as KoalaBear.mul: reduction by X^5 = 1-X^2.
             function times(a, b) -> c {
                 let p := 0x7f000001
+                let pp := mul(p, p)
                 let m := 0xffffffff
                 let a0 := and(a, m)
                 let a1 := and(shr(32, a), m)
                 let a2 := and(shr(64, a), m)
                 let a3 := and(shr(96, a), m)
+                let a4 := and(shr(128, a), m)
                 let b0 := and(b, m)
                 let b1 := and(shr(32, b), m)
                 let b2 := and(shr(64, b), m)
                 let b3 := and(shr(96, b), m)
-                let c0 := mod(add(mul(a0, b0), mul(3, add(add(mul(a1, b3), mul(a2, b2)), mul(a3, b1)))), p)
-                let c1 := mod(add(add(mul(a0, b1), mul(a1, b0)), mul(3, add(mul(a2, b3), mul(a3, b2)))), p)
-                let c2 := mod(add(add(add(mul(a0, b2), mul(a1, b1)), mul(a2, b0)), mul(3, mul(a3, b3))), p)
-                let c3 := mod(add(add(mul(a0, b3), mul(a1, b2)), add(mul(a2, b1), mul(a3, b0))), p)
-                c := or(or(c0, shl(32, c1)), or(shl(64, c2), shl(96, c3)))
+                let b4 := and(shr(128, b), m)
+                let c5 := add(add(mul(a1, b4), mul(a2, b3)), add(mul(a3, b2), mul(a4, b1)))
+                let c6 := add(add(mul(a2, b4), mul(a3, b3)), mul(a4, b2))
+                let c7 := add(mul(a3, b4), mul(a4, b3))
+                let c8 := mul(a4, b4)
+                let r0 := mod(sub(add(add(mul(a0, b0), c5), pp), c8), p)
+                let r1 := mod(add(add(mul(a0, b1), mul(a1, b0)), c6), p)
+                let r2 :=
+                    mod(sub(add(add(add(add(mul(a0, b2), mul(a1, b1)), mul(a2, b0)), add(c7, c8)), mul(4, pp)), c5), p)
+                let r3 :=
+                    mod(
+                        sub(
+                            add(add(add(add(mul(a0, b3), mul(a1, b2)), add(mul(a2, b1), mul(a3, b0))), c8), mul(3, pp)),
+                            c6
+                        ),
+                        p
+                    )
+                let r4 :=
+                    mod(
+                        sub(
+                            add(
+                                add(add(add(mul(a0, b4), mul(a1, b3)), add(mul(a2, b2), mul(a3, b1))), mul(a4, b0)),
+                                mul(2, pp)
+                            ),
+                            c7
+                        ),
+                        p
+                    )
+                c := or(or(or(r0, shl(32, r1)), or(shl(64, r2), shl(96, r3))), shl(128, r4))
             }
             function scale(a, b) -> c {
                 let p := 0x7f000001
                 let m := 0xffffffff
                 c := or(
-                    or(mod(mul(and(a, m), b), p), shl(32, mod(mul(and(shr(32, a), m), b), p))),
-                    or(shl(64, mod(mul(and(shr(64, a), m), b), p)), shl(96, mod(mul(and(shr(96, a), m), b), p)))
+                    or(
+                        or(mod(mul(and(a, m), b), p), shl(32, mod(mul(and(shr(32, a), m), b), p))),
+                        or(shl(64, mod(mul(and(shr(64, a), m), b), p)), shl(96, mod(mul(and(shr(96, a), m), b), p)))
+                    ),
+                    shl(128, mod(mul(and(shr(128, a), m), b), p))
                 )
             }
             let length := mload(program)

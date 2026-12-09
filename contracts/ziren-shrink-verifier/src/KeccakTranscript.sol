@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.30;
 
+import {KoalaBear as F} from "./KoalaBear.sol";
+
 library KeccakTranscript {
     struct State {
         bytes32 digest;
@@ -66,31 +68,11 @@ library KeccakTranscript {
         append(s, value, 4);
     }
 
+    /// Absorb the five lanes c0..c4 as 20 bytes, each lane little-endian.
     function observeE(State memory s, uint256 e) internal pure {
-        require(
-            uint32(e) < 0x7f000001 && uint32(e >> 32) < 0x7f000001 && uint32(e >> 64) < 0x7f000001
-                && uint32(e >> 96) < 0x7f000001,
-            "canonical transcript extension"
-        );
-        uint256 value;
-        assembly ("memory-safe") {
-            // Byte reversal in the low 128 bits, followed by left alignment.
-            value := or(
-                shl(8, and(e, 0x00ff00ff00ff00ff00ff00ff00ff00ff)),
-                and(shr(8, e), 0x00ff00ff00ff00ff00ff00ff00ff00ff)
-            )
-            value := or(
-                shl(16, and(value, 0x0000ffff0000ffff0000ffff0000ffff)),
-                and(shr(16, value), 0x0000ffff0000ffff0000ffff0000ffff)
-            )
-            value := or(
-                shl(32, and(value, 0x00000000ffffffff00000000ffffffff)),
-                and(shr(32, value), 0x00000000ffffffff00000000ffffffff)
-            )
-            value := or(shl(64, and(value, 0x0000000000000000ffffffffffffffff)), shr(64, value))
-            value := shl(128, value)
-        }
-        append(s, value, 16);
+        require(F.canonical(e), "canonical transcript extension");
+        // Byte reversal of the whole word left-aligns the low 160 bits.
+        append(s, F.reverse(e), 20);
     }
 
     function observeHash(State memory s, bytes32 h) internal pure {
@@ -121,7 +103,7 @@ library KeccakTranscript {
     }
 
     function sampleE(State memory s) internal pure returns (uint256 r) {
-        for (uint256 i; i < 4; ++i) {
+        for (uint256 i; i < 5; ++i) {
             r |= sample(s) << (32 * i);
         }
     }

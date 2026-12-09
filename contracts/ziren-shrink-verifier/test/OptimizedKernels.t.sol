@@ -28,21 +28,22 @@ contract OptimizedKernelsTest {
         }
     }
 
-    function testFuzzTowerInverseAndScale(uint128 bits, uint32 scalar) public pure {
+    function testFuzzInverseAndScale(uint160 bits, uint32 scalar) public pure {
         uint256 a;
-        for (uint256 i; i < 4; ++i) {
+        for (uint256 i; i < 5; ++i) {
             a |= (uint256(uint32(bits >> (32 * i))) % F.P) << (32 * i);
         }
         if (a == 0) a = 1;
         uint256 inverse = F.inv(a);
-        require(inverse == F.pow(a, F.P * F.P * F.P * F.P - 2), "tower/Fermat mismatch");
+        require(inverse == F.pow(a, F.P * F.P * F.P * F.P * F.P - 2), "Frobenius/Fermat mismatch");
         require(F.mul(a, inverse) == 1 && F.canonical(inverse), "inverse identity");
+        require(F.frobenius(a) == F.pow(a, F.P), "Frobenius matrix mismatch");
         uint256 b = uint256(scalar) % F.P;
         require(F.scale(a, b) == F.mul(a, b), "scalar multiplication mismatch");
     }
 
     function normal(bytes32 seed) private pure returns (uint256 out) {
-        for (uint256 i; i < 4; ++i) {
+        for (uint256 i; i < 5; ++i) {
             out |= (uint256(uint32(uint256(seed) >> (32 * i))) % F.P) << (32 * i);
         }
     }
@@ -61,7 +62,7 @@ contract OptimizedKernelsTest {
 
     function testHornerMaximumLanes() public pure {
         uint256[] memory coefficients = new uint256[](128);
-        uint256 maximum = uint256(F.P - 1) * 0x1000000010000000100000001;
+        uint256 maximum = uint256(F.P - 1) * 0x100000001000000010000000100000001;
         for (uint256 i; i < coefficients.length; ++i) {
             coefficients[i] = maximum;
         }
@@ -91,7 +92,7 @@ contract OptimizedKernelsTest {
         uint256[] memory expected = new uint256[](8);
         uint256[] memory extensions = new uint256[](8);
         bytes memory packedRow = new bytes(3 + 8 * 4);
-        bytes memory packedExt = new bytes(7 + 8 * 16);
+        bytes memory packedExt = new bytes(7 + 8 * 20);
         uint256 weight = normal(seed);
         for (uint256 i; i < 8; ++i) {
             row[i] = uint256(keccak256(abi.encode(seed, i))) % F.P;
@@ -101,8 +102,8 @@ contract OptimizedKernelsTest {
             for (uint256 j; j < 4; ++j) {
                 packedRow[3 + 4 * i + j] = bytes1(uint8(row[i] >> (8 * j)));
             }
-            for (uint256 j; j < 16; ++j) {
-                packedExt[7 + 16 * i + j] = bytes1(uint8(extensions[i] >> (8 * j)));
+            for (uint256 j; j < 20; ++j) {
+                packedExt[7 + 20 * i + j] = bytes1(uint8(extensions[i] >> (8 * j)));
             }
         }
         F.accumulatePackedBaseRow(values, packedRow, 3, weight);
@@ -164,7 +165,7 @@ contract OptimizedKernelsTest {
             } else if (i % 3 == 1) {
                 uint256 e;
                 bytes memory encoded;
-                for (uint256 j; j < 4; ++j) {
+                for (uint256 j; j < 5; ++j) {
                     uint256 x = uint256(uint32(uint256(seed) >> (32 * j))) % F.P;
                     e |= x << (32 * j);
                     encoded = bytes.concat(encoded, le32(x));

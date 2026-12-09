@@ -7,13 +7,12 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-FLAGS = '''path-views fused-base batch-inverse fast-poseidon tower-mulmod assertion-facts
+FLAGS = '''path-views fused-base batch-inverse fast-poseidon assertion-facts
 proof-cache bulk-observe dead-arithmetic closing-module fast-sample inplace-tail
-calldata-tail fused-dot matrix-cache matrix-left-only fast-whir-transcript
-offload-queries matrix-query-folds branchless-products stream-query-folds tensor-query-folds
+calldata-tail fast-whir-transcript offload-queries wide-query-folds branchless-products
 loop-partial-rounds tracked-partial-sum stack-registers isolate-public-hash
 assembly-initial transpose-initial-fold assembly-closing validated-leaf-fields canonical-query-inputs
-fixed-whir-profile calldata-closing native-closing-driver vector-proof-cache direct-updates contiguous-results offload-proof-cache
+fixed-whir-profile calldata-closing native-closing-driver direct-updates contiguous-results offload-proof-cache
 packed-canonical derived-query-inputs shared-power-table zero-run-fields'''.split()
 
 

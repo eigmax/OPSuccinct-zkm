@@ -1,6 +1,10 @@
 // Auxiliary closing arithmetic only. Strict canonical ABI; no proof validity result.
 // Owned memory: scratch/free pointer below 128, 25 cache pointers in [128,928).
-// memoryguard reserves compiler spills before the wide polynomial, MLE row and caches.
+// memoryguard reserves compiler spills before the polynomial tables, MLE row and caches.
+//
+// Inputs and the result use the packed canonical encoding (lane i at bit 32*i).
+// Every packed input is checked canonical and converted once; all arithmetic
+// below runs in the wide encoding (lane i at bit 51*i) of NativeFieldArithmetic.
 object "NativeClosingDriver" {code {datacopy(0,dataoffset("R"),datasize("R")) return(0,datasize("R"))} object "R" {code {
 mstore(0x40,memoryguard(928))
 if or(lt(calldatasize(),196),iszero(eq(shr(224,calldataload(0)),EVALUATE_SELECTOR))){driverFail()}
@@ -23,80 +27,146 @@ let nativeRequestsLength:=calldataload(nativeRequestsLengthAt)
 let nativeRequestsStart:=add(nativeRequestsLengthAt,32)
 if gt(nativeRequestsLength,div(sub(calldatasize(),nativeRequestsStart),32)){driverFail()}
 if iszero(eq(calldatasize(),add(nativeRequestsStart,mul(nativeRequestsLength,32)))){driverFail()}
-let nativeWideData:=mload(0x40)
-let nativeRowData:=add(nativeWideData,mul(nativePolyLength,32))
+// Wide randomness, Horner table (two words per coefficient), wide
+// coefficients and one reusable MLE row.
+let nativeRandomData:=mload(0x40)
+let nativeHornerData:=add(nativeRandomData,mul(nativeRLength,32))
+let nativeCoefficientData:=add(nativeHornerData,mul(nativePolyLength,64))
+let nativeRowData:=add(nativeCoefficientData,mul(nativePolyLength,32))
 mstore(0x40,add(nativeRowData,mul(nativePolyLength,32)))
 
         DRIVER_ARITHMETIC
 
-
-        FACTOR_CORE
-        HORNER_CORE
         function driverCanonical(a)->valid {
-            let flags:=and(or(a,add(a,0x00ffffff00ffffff00ffffff00ffffff)),0x80000000800000008000000080000000)
-            valid:=iszero(or(shr(128,a),flags))
+            let flags:=and(or(a,add(a,0x00ffffff00ffffff00ffffff00ffffff00ffffff)),0x8000000080000000800000008000000080000000)
+            valid:=iszero(or(shr(160,a),flags))
         }
         function driverFail(){mstore(0,shl(224,INVALID_CLOSING)) revert(0,4)}
-        function driverPrepare(rStart,rCount,foldCount)->cacheData {
+        // Five words per pair (r,s), one per lane: that lane of (1-r)(1-s),
+        // r(1-s), (1-r)s and rs at radix 2^64. An odd last coordinate
+        // follows as one wide word.
+        function driverPrepare(randomData,rCount,foldCount)->cacheData {
             let pairCount:=div(foldCount,2)
             cacheData:=mload(0x40)
-            mstore(0x40,add(cacheData,mul(add(mul(pairCount,4),1),32)))
-            let rAt:=add(rStart,mul(sub(rCount,foldCount),32))
+            mstore(0x40,add(cacheData,mul(add(mul(pairCount,5),1),32)))
+            let rAt:=add(randomData,mul(sub(rCount,foldCount),32))
             let cacheAt:=cacheData
-            for{let j:=0}lt(j,pairCount){j:=add(j,1) rAt:=add(rAt,64) cacheAt:=add(cacheAt,128)}{
-                let r:=calldataload(rAt) let s:=calldataload(add(rAt,32))
-                let rs:=driverTimes(r,s)
-                let a:=driverPlus(driverMinus(driverMinus(1,r),s),rs)
-                let b:=driverMinus(r,rs) let c:=driverMinus(s,rs)
-                for{let lane:=0}lt(lane,128){lane:=add(lane,32)}{
+            for{let j:=0}lt(j,pairCount){j:=add(j,1) rAt:=add(rAt,64)}{
+                let r:=mload(rAt) let s:=mload(add(rAt,32))
+                let rs:=driverWideTimes(r,s)
+                let a:=driverWidePlus(driverWideMinus(driverWideMinus(1,r),s),rs)
+                let b:=driverWideMinus(r,rs) let c:=driverWideMinus(s,rs)
+                for{let lane:=0}lt(lane,255){lane:=add(lane,51) cacheAt:=add(cacheAt,32)}{
                     let mask:=0xffffffff
-                    mstore(add(cacheAt,lane),or(or(and(shr(lane,a),mask),shl(64,and(shr(lane,b),mask))),or(shl(128,and(shr(lane,c),mask)),shl(192,and(shr(lane,rs),mask)))))
+                    mstore(cacheAt,or(or(and(shr(lane,a),mask),shl(64,and(shr(lane,b),mask))),or(shl(128,and(shr(lane,c),mask)),shl(192,and(shr(lane,rs),mask)))))
                 }
             }
             mstore(cacheAt,0)
-            if and(foldCount,1){mstore(cacheAt,calldataload(rAt))}
+            if and(foldCount,1){mstore(cacheAt,mload(rAt))}
         }
-        function driverMle(polyStart,polyLength,pointStart,pointLength,rowData)->value {
-            calldatacopy(rowData,polyStart,mul(polyLength,32))
+        // Product over the pairs of a+b*x+c*x^2+rs*x^3 at successive x^4
+        // powers. Each limb of the truncated product is a sum of at most four
+        // terms below p^2, so it is below 4*p^2<2^64: no carry reaches the
+        // top limb, which holds the complete four-term dot of one lane.
+        function factorCore(cacheData,foldCount,baseX)->foldFactor,foldX {
+            let p:=0x7f000001
+            foldFactor:=1
+            let pairEnd:=add(cacheData,mul(div(foldCount,2),160))
+            for{let at:=cacheData}lt(at,pairEnd){at:=add(at,160)}{
+                let x2:=mulmod(baseX,baseX,p)
+                let powers:=or(or(mulmod(x2,baseX,p),shl(64,x2)),or(shl(128,baseX),shl(192,1)))
+                let pair:=or(or(or(mod(shr(192,mul(mload(at),powers)),p),shl(51,mod(shr(192,mul(mload(add(at,32)),powers)),p))),or(shl(102,mod(shr(192,mul(mload(add(at,64)),powers)),p)),shl(153,mod(shr(192,mul(mload(add(at,96)),powers)),p)))),shl(204,mod(shr(192,mul(mload(add(at,128)),powers)),p)))
+                baseX:=mulmod(x2,x2,p)
+                switch eq(at,cacheData)
+                case 1 {foldFactor:=pair}
+                default {foldFactor:=driverWideTimes(foldFactor,pair)}
+            }
+            if and(foldCount,1){
+                // 1+r*(x-1) for the remaining coordinate r.
+                let term:=driverWidePlus(1,driverWideScale(mload(pairEnd),addmod(baseX,0x7f000000,p)))
+                switch eq(cacheData,pairEnd)
+                case 1 {foldFactor:=term}
+                default {foldFactor:=driverWideTimes(foldFactor,term)}
+                baseX:=mulmod(baseX,baseX,p)
+            }
+            foldX:=baseX
+        }
+        // Four Horner steps per reduction over the two-word coefficient
+        // layout. acc and top are reduced below p and coefficients are
+        // canonical, so every lane of a row is at most 4*(p-1)^2+(p-1)<2^64.
+        // coefficientCount is a power of two.
+        function hornerCore(coefficientStart,coefficientCount,basePoint)->polynomialValue {
+            let p:=0x7f000001 let mask:=0xffffffffffffffff
+            let at:=add(coefficientStart,mul(coefficientCount,64))
+            let acc:=0 let top:=0
+            switch eq(coefficientCount,1)
+            case 1 {acc:=mload(coefficientStart) top:=mload(add(coefficientStart,32))}
+            default {
+                let x2:=mulmod(basePoint,basePoint,p)
+                let x3:=mulmod(x2,basePoint,p)
+                let x4:=mulmod(x2,x2,p)
+                if eq(coefficientCount,2){
+                    at:=sub(at,128)
+                    let product:=add(mul(mload(add(at,64)),basePoint),mload(at))
+                    acc:=or(or(mod(and(product,mask),p),shl(64,mod(and(shr(64,product),mask),p))),or(shl(128,mod(and(shr(128,product),mask),p)),shl(192,mod(shr(192,product),p))))
+                    top:=mod(add(mul(mload(add(at,96)),basePoint),mload(add(at,32))),p)
+                }
+                for{}gt(at,coefficientStart){}{
+                    at:=sub(at,256)
+                    let product:=add(add(mul(acc,x4),mul(mload(add(at,192)),x3)),add(add(mul(mload(add(at,128)),x2),mul(mload(add(at,64)),basePoint)),mload(at)))
+                    acc:=or(or(mod(and(product,mask),p),shl(64,mod(and(shr(64,product),mask),p))),or(shl(128,mod(and(shr(128,product),mask),p)),shl(192,mod(shr(192,product),p))))
+                    top:=mod(add(add(mul(top,x4),mul(mload(add(at,224)),x3)),add(add(mul(mload(add(at,160)),x2),mul(mload(add(at,96)),basePoint)),mload(add(at,32)))),p)
+                }
+            }
+            polynomialValue:=or(or(or(and(acc,0xffffffff),shl(51,and(shr(64,acc),0xffffffff))),or(shl(102,and(shr(128,acc),0xffffffff)),shl(153,shr(192,acc)))),shl(204,top))
+        }
+        // Multilinear extension of the wide coefficients at checked packed
+        // coordinates. b-a+p stays below 2p<2^32 in every lane, as the first
+        // product factor admits; the coordinate is canonical.
+        function driverMle(coefficientData,polyLength,pointStart,pointLength,rowData)->value {
+            mcopy(rowData,coefficientData,mul(polyLength,32))
             let n:=polyLength
             let pointEnd:=add(pointStart,mul(pointLength,32))
             for{let pAt:=pointStart}lt(pAt,pointEnd){pAt:=add(pAt,32)}{
                 n:=shr(1,n)
-                let x:=calldataload(pAt)
+                let x:=driverSpread(calldataload(pAt))
                 let rowEnd:=add(rowData,mul(n,32))
                 for{let dst:=rowData let src:=rowData}lt(dst,rowEnd){dst:=add(dst,32) src:=add(src,64)}{
                     let a:=mload(src)
-                    mstore(dst,driverPlus(a,driverTimes(x,driverMinus(mload(add(src,32)),a))))
+                    mstore(dst,driverWidePlus(a,driverWideTimes(sub(add(mload(add(src,32)),0x7f00000100000fe00000200001fc00000400003f800000800007f000001),a),x)))
                 }
             }
             value:=mload(rowData)
         }
-        let closingRStart:=nativeRStart
         let closingRCount:=nativeRLength
-        let closingPolyStart:=nativePolyStart
         let closingPolyLength:=nativePolyLength
-        let closingWide:=nativeWideData
-        let closingRow:=nativeRowData
         let closingTables:=128
-        for{let rAt:=closingRStart let rEnd:=add(closingRStart,mul(closingRCount,32))}lt(rAt,rEnd){rAt:=add(rAt,32)}{
-            if iszero(driverCanonical(calldataload(rAt))){driverFail()}
+        for{let j:=0}lt(j,closingRCount){j:=add(j,1)}{
+            let value:=calldataload(add(nativeRStart,mul(j,32)))
+            if iszero(driverCanonical(value)){driverFail()}
+            mstore(add(nativeRandomData,mul(j,32)),driverSpread(value))
         }
         for{let j:=0}lt(j,closingPolyLength){j:=add(j,1)}{
-            let value:=calldataload(add(closingPolyStart,mul(j,32)))
+            let value:=calldataload(add(nativePolyStart,mul(j,32)))
             if iszero(driverCanonical(value)){driverFail()}
             let mask:=0xffffffff
-            mstore(add(closingWide,mul(j,32)),or(or(and(value,mask),shl(64,and(shr(32,value),mask))),or(shl(128,and(shr(64,value),mask)),shl(192,shr(96,value)))))
+            // Lanes 0..3 at radix 2^64, then the fifth lane in its own word.
+            mstore(add(nativeHornerData,mul(j,64)),or(or(and(value,mask),shl(64,and(shr(32,value),mask))),or(shl(128,and(shr(64,value),mask)),shl(192,and(shr(96,value),mask)))))
+            mstore(add(add(nativeHornerData,mul(j,64)),32),shr(128,value))
+            mstore(add(nativeCoefficientData,mul(j,32)),driverSpread(value))
         }
         let closingCursor:=nativeRequestsStart
         let closingEnd:=add(closingCursor,mul(nativeRequestsLength,32))
         let closingTotal:=0
         for{}lt(closingCursor,closingEnd){}{
+            // Header: coefficient in bits 0..159, variable count in 160..167,
+            // monomial flag at 168, base point in 192..223; other bits zero.
             let header:=calldataload(closingCursor) closingCursor:=add(closingCursor,32)
-            let coeff:=and(header,0xffffffffffffffffffffffffffffffff)
-            let vars:=and(shr(128,header),255)
-            let monomial:=and(shr(136,header),1)
-            let x:=and(shr(160,header),0xffffffff)
-            if or(or(shr(192,header),and(shr(137,header),0x7fffff)),or(iszero(driverCanonical(coeff)),or(lt(vars,finalLog),gt(vars,add(closingRCount,finalLog))))){driverFail()}
+            let coeff:=and(header,0xffffffffffffffffffffffffffffffffffffffff)
+            let vars:=and(shr(160,header),255)
+            let monomial:=and(shr(168,header),1)
+            let x:=and(shr(192,header),0xffffffff)
+            if or(or(shr(224,header),and(shr(169,header),0x7fffff)),or(iszero(driverCanonical(coeff)),or(lt(vars,finalLog),gt(vars,add(closingRCount,finalLog))))){driverFail()}
             let foldCount:=sub(vars,finalLog)
             let factor:=1 let evaluation:=0
             switch monomial
@@ -104,10 +174,10 @@ mstore(0x40,add(nativeRowData,mul(nativePolyLength,32)))
                 if iszero(lt(x,0x7f000001)){driverFail()}
                 let tableAt:=add(closingTables,mul(foldCount,32))
                 let cacheData:=mload(tableAt)
-                if iszero(cacheData){cacheData:=driverPrepare(closingRStart,closingRCount,foldCount) mstore(tableAt,cacheData)}
+                if iszero(cacheData){cacheData:=driverPrepare(nativeRandomData,closingRCount,foldCount) mstore(tableAt,cacheData)}
                 let finalPoint
                 factor,finalPoint:=factorCore(cacheData,foldCount,x)
-                evaluation:=hornerCore(closingWide,closingPolyLength,finalPoint)
+                evaluation:=hornerCore(nativeHornerData,closingPolyLength,finalPoint)
             }
             default {
                 if or(x,gt(vars,div(sub(closingEnd,closingCursor),32))){driverFail()}
@@ -115,17 +185,18 @@ mstore(0x40,add(nativeRowData,mul(nativePolyLength,32)))
                 for{let at:=closingCursor}lt(at,pointEnd){at:=add(at,32)}{
                     if iszero(driverCanonical(calldataload(at))){driverFail()}
                 }
-                let rAt:=add(closingRStart,mul(sub(closingRCount,foldCount),32))
+                let rAt:=add(nativeRandomData,mul(sub(closingRCount,foldCount),32))
                 for{let j:=0}lt(j,foldCount){j:=add(j,1) rAt:=add(rAt,32)}{
-                    let y:=calldataload(rAt)
-                    let pointValue:=calldataload(add(closingCursor,mul(j,32)))
-                    let term:=driverPlus(driverMinus(1,y),driverTimes(pointValue,driverMinus(driverPlus(y,y),1)))
-                    factor:=driverTimes(factor,term)
+                    // eq(point,y) = (1-y) + (2*y-1)*point.
+                    let y:=mload(rAt)
+                    let pointValue:=driverSpread(calldataload(add(closingCursor,mul(j,32))))
+                    let term:=driverWidePlus(driverWideMinus(1,y),driverWideTimes(pointValue,driverWideMinus(driverWidePlus(y,y),1)))
+                    factor:=driverWideTimes(factor,term)
                 }
-                evaluation:=driverMle(closingPolyStart,closingPolyLength,add(closingCursor,mul(foldCount,32)),finalLog,closingRow)
+                evaluation:=driverMle(nativeCoefficientData,closingPolyLength,add(closingCursor,mul(foldCount,32)),finalLog,nativeRowData)
                 closingCursor:=pointEnd
             }
-            closingTotal:=driverPlus(closingTotal,driverTimes(coeff,driverTimes(factor,evaluation)))
+            closingTotal:=driverWidePlus(closingTotal,driverWideTimes(driverSpread(coeff),driverWideTimes(factor,evaluation)))
         }
-        mstore(0,closingTotal) return(0,32)
+        mstore(0,driverCompress(closingTotal)) return(0,32)
     }}}

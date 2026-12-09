@@ -85,24 +85,30 @@ contract ShrinkReferenceVerifier {
                 default {
                     switch iszero(and(id, 0x20000000))
                     case 0 {
-                        if iszero(lt(add(index, 3), mload(add(e, 32)))) {
+                        // An extension operand is five consecutive LE32 fields.
+                        if iszero(lt(add(index, 4), mload(add(e, 32)))) {
                             mstore(0, errorSelector)
                             revert(0, 4)
                         }
-                        let w := shr(128, mload(add(add(mload(e), 70), mul(4, index))))
+                        let w := mload(add(add(mload(e), 70), mul(4, index)))
                         value := or(
-                            shl(8, and(w, 0x00ff00ff00ff00ff00ff00ff00ff00ff)),
-                            and(shr(8, w), 0x00ff00ff00ff00ff00ff00ff00ff00ff)
+                            shl(8, and(w, 0x00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff)),
+                            and(shr(8, w), 0x00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff)
                         )
                         value := or(
-                            shl(16, and(value, 0x0000ffff0000ffff0000ffff0000ffff)),
-                            and(shr(16, value), 0x0000ffff0000ffff0000ffff0000ffff)
+                            shl(16, and(value, 0x0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff)),
+                            and(shr(16, value), 0x0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff)
                         )
                         value := or(
-                            shl(32, and(value, 0x00000000ffffffff00000000ffffffff)),
-                            and(shr(32, value), 0x00000000ffffffff00000000ffffffff)
+                            shl(32, and(value, 0x00000000ffffffff00000000ffffffff00000000ffffffff00000000ffffffff)),
+                            and(shr(32, value), 0x00000000ffffffff00000000ffffffff00000000ffffffff00000000ffffffff)
                         )
-                        value := or(shl(64, and(value, 0x0000000000000000ffffffffffffffff)), shr(64, value))
+                        value := or(
+                            shl(64, and(value, 0x0000000000000000ffffffffffffffff0000000000000000ffffffffffffffff)),
+                            and(shr(64, value), 0x0000000000000000ffffffffffffffff0000000000000000ffffffffffffffff)
+                        )
+                        // The 20 wire bytes are now the low 160 bits, c0 in the low lane.
+                        value := and(or(shl(128, value), shr(128, value)), 0xffffffffffffffffffffffffffffffffffffffff)
                     }
                     default {
                         switch iszero(and(id, 0x10000000))
@@ -141,7 +147,7 @@ contract ShrinkReferenceVerifier {
             }
         } else if (kind == 1 || kind == 2) {
             uint256 first = n(r, 4);
-            uint256 stride = kind == 1 ? 4 : 16;
+            uint256 stride = kind == 1 ? 4 : 20;
             if (first + length * (stride / 4) > e.fields) revert InvalidProgram();
             bytes memory packet = e.packet;
             assembly ("memory-safe") {
@@ -161,21 +167,25 @@ contract ShrinkReferenceVerifier {
                         )
                     }
                     default {
-                        w := shr(128, w)
                         let value :=
                             or(
-                                shl(8, and(w, 0x00ff00ff00ff00ff00ff00ff00ff00ff)),
-                                and(shr(8, w), 0x00ff00ff00ff00ff00ff00ff00ff00ff)
+                                shl(8, and(w, 0x00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff)),
+                                and(shr(8, w), 0x00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff00ff)
                             )
                         value := or(
-                            shl(16, and(value, 0x0000ffff0000ffff0000ffff0000ffff)),
-                            and(shr(16, value), 0x0000ffff0000ffff0000ffff0000ffff)
+                            shl(16, and(value, 0x0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff)),
+                            and(shr(16, value), 0x0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff0000ffff)
                         )
                         value := or(
-                            shl(32, and(value, 0x00000000ffffffff00000000ffffffff)),
-                            and(shr(32, value), 0x00000000ffffffff00000000ffffffff)
+                            shl(32, and(value, 0x00000000ffffffff00000000ffffffff00000000ffffffff00000000ffffffff)),
+                            and(shr(32, value), 0x00000000ffffffff00000000ffffffff00000000ffffffff00000000ffffffff)
                         )
-                        value := or(shl(64, and(value, 0x0000000000000000ffffffffffffffff)), shr(64, value))
+                        value := or(
+                            shl(64, and(value, 0x0000000000000000ffffffffffffffff0000000000000000ffffffffffffffff)),
+                            and(shr(64, value), 0x0000000000000000ffffffffffffffff0000000000000000ffffffffffffffff)
+                        )
+                        // The 20 wire bytes are now the low 160 bits, c0 in the low lane.
+                        value := and(or(shl(128, value), shr(128, value)), 0xffffffffffffffffffffffffffffffffffffffff)
                         mstore(dst, value)
                     }
                 }
@@ -304,7 +314,7 @@ contract ShrinkReferenceVerifier {
         e.regs = new uint256[](n(r, 4));
         e.outputDigest = expectedOutputDigest;
         if (
-            wire.length != 38 + 4 * e.fields + 32 * e.hashes || bytes4(wire[:4]) != 0x5a4b4554 || wire[4] != 0x01
+            wire.length != 38 + 4 * e.fields + 32 * e.hashes || bytes4(wire[:4]) != 0x5a4b4554 || wire[4] != 0x02
                 || wire[5] != 0x00 || bytes32(wire[6:38]) != profile
         ) revert InvalidPacket();
         bytes memory packet = e.packet;
