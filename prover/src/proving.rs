@@ -2,8 +2,8 @@
 //! the SDK sends the program and its input to, or by another process that
 //! takes requests from a spool directory (see [`Spool`]).
 //!
-//! DA and state proofs are compressed, so that the aggregation guest can
-//! verify them recursively; the aggregation proof is Groth16 or PLONK for the
+//! DA, signature and range proofs are compressed, so that the aggregation
+//! guest can verify them recursively; the aggregation proof is Groth16 or PLONK for the
 //! on-chain verifier. In mock mode every guest is only executed: proofs are
 //! placeholders, and the aggregation skips the recursive checks. A proving
 //! network makes compressed and Groth16 proofs, so the aggregation proof is
@@ -89,10 +89,27 @@ impl Program {
         self.vk.hash_u32()
     }
 
-    /// The on-chain program key (BN254 hash), as `ProofConfig.aggregationVkey` of Metis `L1Settlement`.
+    /// The on-chain program key (BN254 hash), as `aggregationVkey` of Metis `ZirenRangeVerifier`.
     pub fn vkey_bytes32(&self) -> B256 {
         self.vk.bytes32().parse().expect("bytes32 is hex")
     }
+}
+
+/// The program a sub-proof of an aggregation is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sub {
+    Da,
+    Signature,
+    Range,
+}
+
+/// Paths of the four guest ELFs, as built by `guest/build.sh`.
+#[derive(Debug, Clone, Copy)]
+pub struct Elfs<'a> {
+    pub da: &'a Path,
+    pub signature: &'a Path,
+    pub range: &'a Path,
+    pub aggregation: &'a Path,
 }
 
 pub struct Prover {
@@ -104,6 +121,7 @@ pub struct Prover {
     /// Spool directory of [`Backend::Spool`].
     pub spool: Option<Spool>,
     pub da: Program,
+    pub signature: Program,
     pub range: Program,
     pub aggregation: Program,
 }
@@ -123,7 +141,7 @@ impl Prover {
         aggregation_mode: AggregationMode,
         network: &Network,
         spool_dir: Option<&Path>,
-        elfs: [&Path; 3],
+        elfs: Elfs<'_>,
     ) -> Result<Self> {
         let spool = match backend {
             Backend::Spool => Some(Spool::open(
@@ -147,14 +165,20 @@ impl Prover {
             }
         };
         let load = |path: &Path| -> Result<Program> {
-            let elf = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+            let elf = std::fs::read(path).with_context(|| {
+                format!(
+                    "read guest ELF {} (build the guests with guest/build.sh)",
+                    path.display()
+                )
+            })?;
             let (pk, vk) = client.setup(&elf);
             Ok(Program { elf, pk, vk })
         };
         Ok(Self {
-            da: load(elfs[0])?,
-            range: load(elfs[1])?,
-            aggregation: load(elfs[2])?,
+            da: load(elfs.da)?,
+            signature: load(elfs.signature)?,
+            range: load(elfs.range)?,
+            aggregation: load(elfs.aggregation)?,
             client,
             backend,
             aggregation_mode,
@@ -185,7 +209,16 @@ impl Prover {
         })
     }
 
-    /// A compressed proof of the DA or state guest.
+    /// The program of a sub-proof kind.
+    pub fn program(&self, sub: Sub) -> &Program {
+        match sub {
+            Sub::Da => &self.da,
+            Sub::Signature => &self.signature,
+            Sub::Range => &self.range,
+        }
+    }
+
+    /// A compressed proof of the DA, signature or range guest.
     pub fn prove_compressed(&self, program: &Program, stdin: ZKMStdin) -> Result<Proved> {
         let start = Instant::now();
         let cycles = (self.backend == Backend::Mock)
@@ -203,23 +236,25 @@ impl Prover {
         Self::finish(proof, cycles, start)
     }
 
-    /// The aggregation proof. `subproofs` are the stored compressed DA proofs,
-    /// then the state proofs, in the order the guest verifies them.
+    /// The aggregation proof. `subproofs` are the stored compressed proofs in
+    /// the order the guest verifies them: every DA proof, then every
+    /// signature proof, then every range proof
+    /// (`inputs::aggregation_parts`). They are written to the stdin in that
+    /// order, each with the key of its program.
     pub fn prove_aggregation(
         &self,
         mut stdin: ZKMStdin,
-        subproofs: &[(Vec<u8>, bool)],
+        subproofs: &[(Vec<u8>, Sub)],
     ) -> Result<Proved> {
         let start = Instant::now();
         let mock = self.backend == Backend::Mock;
         if !mock {
-            for (bytes, is_da) in subproofs {
+            for (bytes, sub) in subproofs {
                 let proof: ZKMProofWithPublicValues = bincode::deserialize(bytes)?;
                 let ZKMProof::Compressed(reduced) = proof.proof else {
                     anyhow::bail!("sub-proof is not compressed");
                 };
-                let vk = if *is_da { &self.da.vk } else { &self.range.vk };
-                stdin.write_proof(*reduced, vk.vk.clone());
+                stdin.write_proof(*reduced, self.program(*sub).vk.vk.clone());
             }
         }
         let cycles = mock

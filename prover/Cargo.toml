@@ -18,6 +18,7 @@ path = "bin/spool_prove.rs"
 [dependencies]
 metis-da = { path = "../crates/da", features = ["prove"] }
 metis-range = { path = "../crates/range" }
+metis-signature = { path = "../crates/signature" }
 metis-aggregation = { path = "../crates/aggregation", features = ["witness"] }
 metis-da-blob = { workspace = true }
 metis-protocol = { workspace = true }
@@ -42,3 +43,7 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zkm-sdk = { git = "https://github.com/ProjectZKM/Ziren.git", rev = "5c54d500fb174ebaf13d622fa05e8e78990e7dd5" }
+
+[dev-dependencies]
+# The Metis history archives the mock node of `tests/node.rs` serves.
+metis-range = { path = "../crates/range", features = ["archive"] }

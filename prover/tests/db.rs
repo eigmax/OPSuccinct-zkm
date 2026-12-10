@@ -13,6 +13,7 @@ async fn db(tag: u8) -> Option<Db> {
 fn commitments(x: u8) -> Commitments {
     Commitments {
         da_vkey: B256::repeat_byte(x),
+        signature_vkey: B256::repeat_byte(x + 4),
         range_vkey: B256::repeat_byte(x + 1),
         aggregation_vkey: B256::repeat_byte(x + 2),
         rollup_config_hash: B256::repeat_byte(x + 3),
@@ -82,6 +83,17 @@ async fn request_lifecycle() {
     let next = db.next_unrequested(&c).await.unwrap().unwrap();
     assert_eq!(next.id, da);
 
+    // Another signature program alone is another set of requests.
+    let other_signature = Commitments {
+        signature_vkey: B256::repeat_byte(0x99),
+        ..c
+    };
+    assert!(
+        db.next_unrequested(&other_signature)
+            .await
+            .unwrap()
+            .is_none()
+    );
     // Other program keys see nothing.
     assert!(
         db.next_unrequested(&commitments(0x20))
@@ -247,21 +259,61 @@ async fn index_and_frontier_queries() {
     assert_eq!(at[0].batch_id, vec![0xa2; 32], "fewest blobs first");
     assert!(db.batches_at(1, B256::ZERO).await.unwrap().is_empty());
 
-    let hashes = [B256::repeat_byte(7)];
-    db.insert_publication(
-        B256::repeat_byte(0xc1),
-        B256::repeat_byte(0xa2),
-        0,
-        &hashes,
+    // Two publications of one Batch, the later L1 block inserted first, and
+    // the first one seen twice.
+    let batch = B256::repeat_byte(0xa2);
+    let publish = |tx: u8, log: u64, offset: u32, hashes: Vec<B256>, block: u64| {
+        let db = &db;
+        async move {
+            db.insert_publication(
+                batch,
+                B256::repeat_byte(tx),
+                log,
+                offset,
+                &hashes,
+                block,
+                B256::ZERO,
+                1000 + block,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    publish(0xc2, 0, 0, vec![B256::repeat_byte(7)], 7).await;
+    publish(
+        0xc1,
+        3,
+        1,
+        vec![B256::repeat_byte(8), B256::repeat_byte(9)],
         6,
-        B256::ZERO,
-        1000,
     )
-    .await
-    .unwrap();
-    let pubs = db.publications(B256::repeat_byte(0xa2)).await.unwrap();
-    assert_eq!(pubs.len(), 1);
-    assert_eq!(pubs[0].versioned_hashes, vec![vec![7u8; 32]]);
+    .await;
+    publish(
+        0xc1,
+        3,
+        1,
+        vec![B256::repeat_byte(8), B256::repeat_byte(9)],
+        6,
+    )
+    .await;
+    let pubs = db.publications(batch).await.unwrap();
+    assert_eq!(pubs.len(), 2);
+    // In L1 order.
+    assert_eq!(pubs[0].tx_hash, vec![0xc1; 32]);
+    assert_eq!((pubs[0].log_index, pubs[0].blob_offset), (3, 1));
+    assert_eq!(pubs[0].versioned_hashes, vec![vec![8u8; 32], vec![9u8; 32]]);
+    assert_eq!(pubs[1].versioned_hashes, vec![vec![7u8; 32]]);
+    assert_eq!(pubs[1].l1_block_time, 1007);
+    // Together they publish the three blobs of a Batch; the later completes it.
+    let done = metis_prover::l1::published(3, &pubs).unwrap().unwrap();
+    assert_eq!(done.completed_by, 1);
+    assert_eq!(done.hashes, [7u8, 8, 9].map(B256::repeat_byte).to_vec());
+    assert!(
+        db.publications(B256::repeat_byte(0xa3))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let registry = Address::repeat_byte(9).create(std::process::id() as u64);
     assert!(db.latest_checkpoint(registry).await.unwrap().is_none());
@@ -299,4 +351,56 @@ async fn index_and_frontier_queries() {
     db.set_cursor(100).await.unwrap();
     db.set_cursor(120).await.unwrap();
     assert_eq!(db.cursor().await.unwrap(), Some(120));
+}
+
+/// The signature proof of a Batch is a request of its own kind beside the
+/// Batch's DA proof: same heights and Batch, stored and found separately.
+#[tokio::test]
+async fn signature_requests_are_per_batch() {
+    let Some(db) = db(5).await else { return };
+    let c = commitments(0x40);
+    let batch = B256::repeat_byte(0xbb);
+    let ask = |t| {
+        db.insert_request(
+            t,
+            RequestMode::Real,
+            1,
+            39,
+            std::slice::from_ref(&batch),
+            None,
+            &c,
+        )
+    };
+    let da = ask(RequestType::Da).await.unwrap();
+    let signature = ask(RequestType::Signature).await.unwrap();
+    assert_ne!(da, signature);
+
+    let live = db
+        .live_requests(RequestType::Signature, 0, &c)
+        .await
+        .unwrap();
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].id, signature);
+    assert_eq!(live[0].req_type, RequestType::Signature);
+    assert_eq!(live[0].batch_ids(), vec![batch]);
+    // The DA proof is started first at the same heights.
+    assert_eq!(db.next_unrequested(&c).await.unwrap().unwrap().id, da);
+
+    // A failed signature proof counts for that kind only.
+    db.fail(signature, "the node has no signed record of height 7")
+        .await
+        .unwrap();
+    let failures = |t| db.failures(t, 1, 39, std::slice::from_ref(&batch), None);
+    assert_eq!(failures(RequestType::Signature).await.unwrap(), 1);
+    assert_eq!(failures(RequestType::Da).await.unwrap(), 0);
+    assert!(
+        db.live_requests(RequestType::Signature, 0, &c)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // An unavailable input is not counted.
+    let again = ask(RequestType::Signature).await.unwrap();
+    db.fail_input(again, "node unreachable").await.unwrap();
+    assert_eq!(failures(RequestType::Signature).await.unwrap(), 1);
 }

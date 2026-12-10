@@ -129,8 +129,9 @@ impl Db {
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_publication(
         &self,
-        publication_id: B256,
         batch_id: B256,
+        tx_hash: B256,
+        log_index: u64,
         offset: u32,
         hashes: &[B256],
         l1_block: u64,
@@ -139,14 +140,15 @@ impl Db {
     ) -> Result<()> {
         let hashes: Vec<Vec<u8>> = hashes.iter().map(|h| h.to_vec()).collect();
         sqlx::query(
-            "INSERT INTO publications (l1_chain_id, settlement_address, publication_id, batch_id, blob_offset,
+            "INSERT INTO publications (l1_chain_id, settlement_address, batch_id, tx_hash, log_index, blob_offset,
                  versioned_hashes, l1_block_number, l1_block_hash, l1_block_time)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING",
         )
         .bind(self.chain_id)
         .bind(&self.settlement)
-        .bind(publication_id.as_slice())
         .bind(batch_id.as_slice())
+        .bind(tx_hash.as_slice())
+        .bind(log_index as i64)
         .bind(offset as i32)
         .bind(hashes)
         .bind(l1_block as i64)
@@ -237,12 +239,13 @@ impl Db {
         .await?)
     }
 
+    /// The publications of a Batch, in the order L1 included them.
     pub async fn publications(&self, batch_id: B256) -> Result<Vec<Publication>> {
         Ok(sqlx::query_as(
-            "SELECT publication_id, batch_id, blob_offset, versioned_hashes, l1_block_number, l1_block_hash,
+            "SELECT batch_id, tx_hash, log_index, blob_offset, versioned_hashes, l1_block_number, l1_block_hash,
                  l1_block_time
              FROM publications WHERE l1_chain_id = $1 AND settlement_address = $2 AND batch_id = $3
-             ORDER BY l1_block_number, blob_offset",
+             ORDER BY l1_block_number, log_index",
         )
         .bind(self.chain_id)
         .bind(&self.settlement)
@@ -268,8 +271,8 @@ impl Db {
         let (id,): (i64,) = sqlx::query_as(
             "INSERT INTO requests (req_type, status, mode, start_height, end_height, batch_ids,
                  history_checkpoint_id, da_vkey, range_vkey, aggregation_vkey, rollup_config_hash,
-                 l1_chain_id, settlement_address)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id",
+                 l1_chain_id, settlement_address, signature_vkey)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING id",
         )
         .bind(req_type)
         .bind(RequestStatus::Unrequested)
@@ -284,6 +287,7 @@ impl Db {
         .bind(c.rollup_config_hash.as_slice())
         .bind(self.chain_id)
         .bind(&self.settlement)
+        .bind(c.signature_vkey.as_slice())
         .fetch_one(&self.pool)
         .await?;
         Ok(id)
@@ -302,6 +306,7 @@ impl Db {
              WHERE l1_chain_id = $1 AND settlement_address = $2 AND req_type = $3 AND end_height > $4
                  AND status IN (0, 1, 2, 3, 4)
                  AND da_vkey = $5 AND range_vkey = $6 AND aggregation_vkey = $7 AND rollup_config_hash = $8
+                 AND signature_vkey = $9
              ORDER BY start_height, id"
         ))
         .bind(self.chain_id)
@@ -312,6 +317,7 @@ impl Db {
         .bind(c.range_vkey.as_slice())
         .bind(c.aggregation_vkey.as_slice())
         .bind(c.rollup_config_hash.as_slice())
+        .bind(c.signature_vkey.as_slice())
         .fetch_all(&self.pool)
         .await?)
     }
@@ -350,6 +356,7 @@ impl Db {
             "SELECT {REQUEST_COLUMNS} FROM requests
              WHERE l1_chain_id = $1 AND settlement_address = $2 AND status = 0
                  AND da_vkey = $3 AND range_vkey = $4 AND aggregation_vkey = $5 AND rollup_config_hash = $6
+                 AND signature_vkey = $7
              ORDER BY req_type = 2 DESC, start_height, req_type, id LIMIT 1"
         ))
         .bind(self.chain_id)
@@ -358,6 +365,7 @@ impl Db {
         .bind(c.range_vkey.as_slice())
         .bind(c.aggregation_vkey.as_slice())
         .bind(c.rollup_config_hash.as_slice())
+        .bind(c.signature_vkey.as_slice())
         .fetch_optional(&self.pool)
         .await?)
     }

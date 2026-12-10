@@ -1,5 +1,5 @@
 //! Prover service for Metis settlement: watches L1Settlement, proves Batches
-//! with the DA, state and aggregation guests and submits `acceptRange`.
+//! with the DA, signature, range and aggregation guests and submits `acceptRange`.
 pub mod blobs;
 pub mod config;
 pub mod contracts;

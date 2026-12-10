@@ -30,10 +30,12 @@ pub enum RequestStatus {
 pub enum RequestType {
     /// One Batch's blobs (DA guest).
     Da = 0,
-    /// Consecutive heights of one Batch (state guest).
+    /// Consecutive heights of one Batch (range guest).
     State = 1,
     /// One settlement (aggregation guest).
     Aggregation = 2,
+    /// One Batch's signatures (signature guest).
+    Signature = 3,
 }
 
 #[derive(sqlx::Type, Debug, Copy, Clone, PartialEq, Eq)]
@@ -80,12 +82,16 @@ pub struct Batch {
     pub blob_count: i32,
 }
 
-/// One blob transaction of a Batch (`DAPublished`).
+/// One blob transaction of a Batch (`DAPublished`): it set the blob
+/// positions `blob_offset..blob_offset + versioned_hashes.len()` in the
+/// Batch's `publishedBitmap`.
 #[derive(FromRow, Debug, Clone)]
 pub struct Publication {
-    pub publication_id: Vec<u8>,
     pub batch_id: Vec<u8>,
+    pub tx_hash: Vec<u8>,
+    pub log_index: i64,
     pub blob_offset: i32,
+    /// The versioned hashes of the transaction's blobs, in order.
     pub versioned_hashes: Vec<Vec<u8>>,
     pub l1_block_number: i64,
     pub l1_block_hash: Vec<u8>,
@@ -96,6 +102,7 @@ pub struct Publication {
 #[derive(Debug, Clone, Copy)]
 pub struct Commitments {
     pub da_vkey: B256,
+    pub signature_vkey: B256,
     pub range_vkey: B256,
     pub aggregation_vkey: B256,
     pub rollup_config_hash: B256,

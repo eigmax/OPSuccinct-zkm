@@ -9,6 +9,7 @@ heights is met, and commits the Batch's 208-byte journal for the
 | --- | --- |
 | Input, checks and journal | [`crates/signature`](../../crates/signature/src/lib.rs), on Metis `metis-protocol` `SignatureBatchVerifier` |
 | Guest entrypoint | [`src/main.rs`](src/main.rs) |
+| Execution in the Ziren executor | [`host`](../../host/bin/execute_signature.rs) `execute-signature` |
 
 ## What it checks
 
@@ -62,7 +63,16 @@ big-endian bytes each, `parentBlockID`, `lastBlockID`, `authListCommitment`.
 
 ```sh
 guest/build.sh signature
+cargo run --release -p metis-host --bin execute-signature -- \
+    guest/signature/target/mipsel-zkm-zkvm-elf/release/metis-signature-program \
+    [archive first last]
 ```
+
+`execute-signature` runs the ELF in the Ziren executor and checks the
+committed journal against `metis_signature::verify`. Without an archive it
+runs Metis's six-height history under its journal with this program's
+signature profile; with a Metis history archive, the heights `first..=last`
+of its signed records as a Batch of their own.
 
 Native tests: `cargo test -p metis-signature`, on Metis's six-height history
 with recovery notices and key reveals, whose journal is Metis's vector, and

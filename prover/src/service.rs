@@ -4,20 +4,26 @@
 //! 1. Index new L1 events (Batches, publications, checkpoints).
 //! 2. Read the Accepted cursor; cancel requests it has settled.
 //! 3. Plan the frontier: contiguous registered Batches from the cursor whose
-//!    blobs are fully published, at most the settlement cap.
-//! 4. Ask for a DA proof per frontier Batch and state proofs over its heights.
+//!    blob positions are all published, at most the settlement cap.
+//! 4. Ask for a DA proof and a signature proof per frontier Batch, and range
+//!    proofs over its heights.
 //! 5. When enough leading Batches are proven, ask for an aggregation proof.
 //! 6. Start queued requests while proving slots are free.
 //! 7. Submit a finished aggregation with `acceptRange`.
 use crate::{
     blobs::Beacon,
     config::Config,
-    contracts::{IDevelopmentProofFixtures, IL1Settlement, StateAnchor, settlement_claim},
+    contracts::{
+        IDevelopmentProofFixtures, IL1Settlement, IZirenRangeVerifier, Programs, StateAnchor,
+        check_adapter, check_submission, settlement_claim,
+    },
     db::{Batch, Commitments, Db, Request, RequestMode, RequestStatus, RequestType},
-    inputs::{self, BatchInfo, Settlement},
-    l1::{Indexer, cover},
+    inputs::{
+        self, BatchInfo, BatchProofs, ChildKeys, Proven, Settlement, SignedRecordUnavailable,
+    },
+    l1::{Indexer, published},
     metis_rpc::{MetisRpc, ReplayConfig},
-    proving::{Backend, Prover, onchain_proof},
+    proving::{Backend, Elfs, Prover, Sub, onchain_proof},
 };
 use alloy::{
     network::EthereumWallet,
@@ -27,7 +33,7 @@ use alloy::{
 use alloy_primitives::{Address, B256, Bytes, keccak256};
 use alloy_sol_types::SolValue;
 use anyhow::{Context, Result, bail, ensure};
-use metis_aggregation::{AggregationInput, aggregate};
+use metis_aggregation::aggregate;
 use metis_range::{RollupConfig, Schedule};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
@@ -35,17 +41,9 @@ use tracing::{error, info, warn};
 use zkm_sdk::ZKMStdin;
 
 /// `METIS_BLOCK_ID`, right-padded: the BlockID domain Metis derives BlockIDs
-/// under (`genesis/profile.json` `BlockIDDomain`, `normal::Header::head`).
-pub const BLOCK_ID_DOMAIN: B256 = {
-    let mut d = [0u8; 32];
-    let s = b"METIS_BLOCK_ID";
-    let mut i = 0;
-    while i < s.len() {
-        d[i] = s[i];
-        i += 1;
-    }
-    B256::new(d)
-};
+/// under (`genesis/profile.json` `BlockIDDomain`, `normal::Header::head`),
+/// which the signature program pins.
+pub const BLOCK_ID_DOMAIN: B256 = B256::new(metis_signature::BLOCK_ID_DOMAIN);
 
 /// Everything a proving task needs; shared by all tasks.
 struct Shared {
@@ -60,6 +58,10 @@ struct Shared {
     l1: DynProvider,
     settlement_address: Address,
     registry: Address,
+    /// `L1Settlement.rangeVerifier()`: the Ziren range verifier, or in mock
+    /// mode Metis's development fixtures.
+    verifier: Address,
+    commitments: Commitments,
 }
 
 pub struct Service {
@@ -70,6 +72,49 @@ pub struct Service {
     commitments: Commitments,
     mode: RequestMode,
     tasks: HashMap<i64, JoinHandle<Result<()>>>,
+}
+
+/// The keys and configuration hash requests are made under.
+fn commitments(prover: &Prover, rollup: &RollupConfig) -> Commitments {
+    Commitments {
+        da_vkey: metis_aggregation::vkey_commitment(&prover.da.vkey_words()),
+        signature_vkey: metis_aggregation::vkey_commitment(&prover.signature.vkey_words()),
+        range_vkey: metis_aggregation::vkey_commitment(&prover.range.vkey_words()),
+        aggregation_vkey: prover.aggregation.vkey_bytes32(),
+        rollup_config_hash: rollup.hash(),
+    }
+}
+
+impl From<&Commitments> for Programs {
+    fn from(c: &Commitments) -> Self {
+        Self {
+            aggregation_vkey: c.aggregation_vkey,
+            range_vkey: c.range_vkey,
+            da_vkey: c.da_vkey,
+            signature_vkey: c.signature_vkey,
+            rollup_config_hash: c.rollup_config_hash,
+        }
+    }
+}
+
+/// What the Ziren range verifier at `verifier` pins, and its profile.
+pub async fn adapter_programs(l1: &DynProvider, verifier: Address) -> Result<(Programs, B256)> {
+    let adapter = IZirenRangeVerifier::new(verifier, l1);
+    let read = async {
+        anyhow::Ok((
+            Programs {
+                aggregation_vkey: adapter.aggregationVkey().call().await?,
+                range_vkey: adapter.rangeVkeyCommitment().call().await?,
+                da_vkey: adapter.daVkeyCommitment().call().await?,
+                signature_vkey: adapter.signatureVkeyCommitment().call().await?,
+                rollup_config_hash: adapter.configHash().call().await?,
+            },
+            adapter.profileID().call().await?,
+        ))
+    };
+    read.await.with_context(|| {
+        format!("the settlement's range verifier {verifier} is not a Ziren range verifier")
+    })
 }
 
 impl Service {
@@ -98,6 +143,7 @@ impl Service {
         let chain_id = l1.get_chain_id().await?;
         let contract = IL1Settlement::new(config.settlement_address, &l1);
         let registry = contract.historyRegistry().call().await?;
+        let verifier = contract.rangeVerifier().call().await?;
         let outbox_domain = contract.outboxDomain().call().await?;
         let successor = contract.successorOutboxDomain().call().await?;
         let activation = contract.outboxActivationE().call().await?;
@@ -133,60 +179,35 @@ impl Service {
                     c.aggregation_mode,
                     &network,
                     c.spool_dir.as_deref(),
-                    [&c.da_elf, &c.range_elf, &c.aggregation_elf],
+                    Elfs {
+                        da: &c.da_elf,
+                        signature: &c.signature_elf,
+                        range: &c.range_elf,
+                        aggregation: &c.aggregation_elf,
+                    },
                 )
             })
             .await??
         };
-        let commitments = Commitments {
-            da_vkey: metis_aggregation::vkey_commitment(&prover.da.vkey_words()),
-            range_vkey: metis_aggregation::vkey_commitment(&prover.range.vkey_words()),
-            aggregation_vkey: prover.aggregation.vkey_bytes32(),
-            rollup_config_hash: rollup.hash(),
-        };
+        let commitments = commitments(&prover, &rollup);
         info!(
             da_vkey = %commitments.da_vkey,
+            signature_vkey = %commitments.signature_vkey,
             range_vkey = %commitments.range_vkey,
             aggregation_vkey = %commitments.aggregation_vkey,
             rollup_config_hash = %commitments.rollup_config_hash,
+            range_verifier = %verifier,
             "programs set up"
         );
-        // L1Settlement verifies a proof of the named configuration's
-        // aggregation key over that configuration's rollup config hash and
-        // range and DA key commitments, so a proof under any other would be
-        // rejected. The development verifier of mock mode accepts pinned pairs
-        // whatever the configuration holds, as long as the name is set.
-        let stored = contract
-            .proofConfigs(config.proof_config_name)
-            .call()
-            .await?;
-        ensure!(
-            stored.aggregationVkey != B256::ZERO,
-            "the settlement has no proof configuration named {}",
-            config.proof_config_name
-        );
+        // The settlement's range verifier is a Ziren adapter that verifies a
+        // proof of one aggregation key over one rollup config hash and three
+        // child key commitments, all immutable, so a proof under any other
+        // would be rejected. Mock mode makes no proof: its settlement's
+        // verifier is the development fixtures contract, which accepts pinned
+        // pairs and has none of these values.
         if config.backend != Backend::Mock {
-            let pinned = Commitments {
-                da_vkey: stored.daVkeyCommitment,
-                range_vkey: stored.rangeVkeyCommitment,
-                aggregation_vkey: stored.aggregationVkey,
-                rollup_config_hash: stored.rollupConfigHash,
-            };
-            ensure!(
-                pinned.rollup_config_hash == commitments.rollup_config_hash,
-                "rollup config hash {} differs from the settlement's {}",
-                commitments.rollup_config_hash,
-                pinned.rollup_config_hash
-            );
-            ensure!(
-                pinned.da_vkey == commitments.da_vkey
-                    && pinned.range_vkey == commitments.range_vkey
-                    && pinned.aggregation_vkey == commitments.aggregation_vkey,
-                "program keys differ from the settlement's: DA {}, range {}, aggregation {}",
-                pinned.da_vkey,
-                pinned.range_vkey,
-                pinned.aggregation_vkey
-            );
+            let (pinned, profile) = adapter_programs(&l1, verifier).await?;
+            check_adapter(&(&commitments).into(), &pinned, profile, settlement.profile)?;
         }
 
         let db = Db::connect(&config.database_url, chain_id, config.settlement_address).await?;
@@ -237,6 +258,8 @@ impl Service {
             ctx: Arc::new(Shared {
                 settlement_address: config.settlement_address,
                 registry,
+                verifier,
+                commitments,
                 config,
                 db,
                 rpc,
@@ -287,8 +310,9 @@ impl Service {
         Ok(())
     }
 
-    /// Contiguous registered Batches from the Accepted cursor whose blobs are
-    /// fully covered by publications.
+    /// Contiguous registered Batches from the Accepted cursor whose blob
+    /// positions are all published: `publishedBitmap[batchID]` is
+    /// `(1 << blobs) - 1` in the L1 block scanned up to.
     async fn frontier(&self, anchor: &StateAnchor) -> Result<Vec<Batch>> {
         let mut out = Vec::new();
         let mut start = anchor.consensusHeight + 1;
@@ -296,15 +320,15 @@ impl Service {
         while out.len() < self.ctx.config.max_settlement_batches {
             let mut next = None;
             for b in self.ctx.db.batches_at(start, parent).await? {
-                let manifest = metis_da::Manifest::abi_decode(&b.manifest)?;
-                let pubs = self
-                    .ctx
-                    .db
-                    .publications(B256::from_slice(&b.batch_id))
-                    .await?;
-                if cover(&manifest.blobVersionedHashes, &pubs).is_some() {
-                    next = Some(b);
-                    break;
+                let id = B256::from_slice(&b.batch_id);
+                let pubs = self.ctx.db.publications(id).await?;
+                match published(b.blob_count as u32, &pubs) {
+                    Ok(Some(_)) => {
+                        next = Some(b);
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => warn!(batch = %id, "publications unusable: {e:#}"),
                 }
             }
             let Some(b) = next else { break };
@@ -356,24 +380,19 @@ impl Service {
         };
         let after = first.start_height as u64 - 1;
         let db = &self.ctx.db;
-        let da = db
-            .live_requests(RequestType::Da, after, &self.commitments)
-            .await?;
-        let state = db
-            .live_requests(RequestType::State, after, &self.commitments)
-            .await?;
+        let live = |t| db.live_requests(t, after, &self.commitments);
+        let da = live(RequestType::Da).await?;
+        let signature = live(RequestType::Signature).await?;
+        let state = live(RequestType::State).await?;
         for b in frontier {
             let id = B256::from_slice(&b.batch_id);
             let ids = [id];
-            if !da.iter().any(|r| r.batch_ids() == ids) {
-                self.ask(
-                    RequestType::Da,
-                    b.start_height as u64,
-                    b.end_height as u64,
-                    &ids,
-                    None,
-                )
-                .await?;
+            let (start, end) = (b.start_height as u64, b.end_height as u64);
+            // One DA proof and one signature proof per Batch.
+            for (t, have) in [(RequestType::Da, &da), (RequestType::Signature, &signature)] {
+                if !have.iter().any(|r| r.batch_ids() == ids) {
+                    self.ask(t, start, end, &ids, None).await?;
+                }
             }
             for (s, e) in self.state_ranges(b) {
                 let have = state.iter().any(|r| {
@@ -387,23 +406,23 @@ impl Service {
         Ok(())
     }
 
-    /// The leading frontier Batches whose DA and state proofs are complete.
+    /// The leading frontier Batches whose DA, signature and range proofs are
+    /// complete, each with the source protocol profile its DA proof commits,
+    /// and when the first of them was asked for.
     async fn proven_prefix(
         &self,
         frontier: &[Batch],
-    ) -> Result<(Vec<Batch>, Option<chrono::NaiveDateTime>)> {
+    ) -> Result<(Vec<(Batch, B256)>, Option<chrono::NaiveDateTime>)> {
         let Some(first) = frontier.first() else {
             return Ok((vec![], None));
         };
         let after = first.start_height as u64 - 1;
         let db = &self.ctx.db;
         let done = |r: &Request| r.status == RequestStatus::Complete;
-        let da = db
-            .live_requests(RequestType::Da, after, &self.commitments)
-            .await?;
-        let state = db
-            .live_requests(RequestType::State, after, &self.commitments)
-            .await?;
+        let live = |t| db.live_requests(t, after, &self.commitments);
+        let da = live(RequestType::Da).await?;
+        let signature = live(RequestType::Signature).await?;
+        let state = live(RequestType::State).await?;
         let mut out = Vec::new();
         let mut oldest = None;
         for b in frontier {
@@ -411,6 +430,9 @@ impl Service {
             let Some(d) = da.iter().find(|r| r.batch_ids() == ids && done(r)) else {
                 break;
             };
+            if !signature.iter().any(|r| r.batch_ids() == ids && done(r)) {
+                break;
+            }
             let complete = self.state_ranges(b).iter().all(|(s, e)| {
                 state.iter().any(|r| {
                     r.batch_ids() == ids
@@ -422,8 +444,13 @@ impl Service {
             if !complete {
                 break;
             }
+            let values = metis_da::DaPublicValues::decode(
+                d.public_values
+                    .as_deref()
+                    .context("DA proof without public values")?,
+            )?;
             oldest = oldest.or(Some(d.created_at));
-            out.push(b.clone());
+            out.push((b.clone(), values.sourceProtocolProfile));
         }
         Ok((out, oldest))
     }
@@ -437,28 +464,29 @@ impl Service {
         if live.iter().any(|r| r.start_height as u64 == start) {
             return Ok(());
         }
-        // One settlement holds Batches of one source profile only; the
-        // aggregation guest rejects any other.
-        let manifests: Vec<&[u8]> = frontier.iter().map(|b| b.manifest.as_slice()).collect();
-        let group = &frontier[..same_source_prefix(&manifests)?];
-        let (proven, oldest) = self.proven_prefix(group).await?;
-        if proven.is_empty() {
+        let (proven, oldest) = self.proven_prefix(frontier).await?;
+        // One settlement holds Batches of one source protocol profile only;
+        // the aggregation guest rejects any other. The Manifest does not
+        // name the profile: it is the one a Batch's DA proof commits.
+        let profiles: Vec<B256> = proven.iter().map(|(_, profile)| *profile).collect();
+        let group = &proven[..same_source_prefix(&profiles)];
+        if group.is_empty() {
             return Ok(());
         }
         // A group that ends at a source profile change cannot grow.
-        let closed = proven.len() == group.len() && group.len() < frontier.len();
+        let closed = group.len() < proven.len();
         let waited = oldest
             .map(|t| (chrono::Utc::now().naive_utc() - t).num_seconds() as u64)
             .unwrap_or_default();
         if !closed
-            && proven.len() < self.ctx.config.min_settlement_batches
+            && group.len() < self.ctx.config.min_settlement_batches
             && waited < self.ctx.config.max_settlement_delay
         {
             return Ok(());
         }
-        let ids: Vec<B256> = proven
+        let ids: Vec<B256> = group
             .iter()
-            .map(|b| B256::from_slice(&b.batch_id))
+            .map(|(b, _)| B256::from_slice(&b.batch_id))
             .collect();
         let registry = self.indexer.registry;
         let checkpoint = match self.ctx.config.history_checkpoint_id {
@@ -497,32 +525,30 @@ impl Service {
             );
             return Ok(());
         }
-        // Nor older than any publication of the Batches: the proof reads
-        // their registrations and publications in the state of its block.
-        // From Gloas on that is the block below the checkpoint's.
+        // Nor older than the publication that set the last bit of a Batch's
+        // bitmap: the proof reads the bitmaps in the state the checkpoint
+        // proves. From Gloas on that is the block below the checkpoint's.
         let authority =
             serde_json::from_str(&self.ctx.rollup.authority).context("authority JSON")?;
         let gloas = metis_range::gloas_slot(&authority)?;
-        let mut published = None;
-        for b in &proven {
-            let manifest = metis_da::Manifest::abi_decode(&b.manifest)?;
+        let mut completed = None;
+        for (b, _) in group {
             let pubs = db.publications(B256::from_slice(&b.batch_id)).await?;
-            let chosen = cover(&manifest.blobVersionedHashes, &pubs)
-                .context("publications no longer cover the Batch")?;
-            for p in chosen {
-                published = published.max(Some(self.ctx.beacon.slot_at(p.l1_block_time as u64)));
-            }
+            let done = published(b.blob_count as u32, &pubs)?
+                .context("the Batch is no longer published in full")?;
+            let time = pubs[done.completed_by].l1_block_time as u64;
+            completed = completed.max(Some(self.ctx.beacon.slot_at(time)));
         }
-        if published.is_some_and(|slot| !state_includes(checkpoint.slot, slot, gloas)) {
+        if completed.is_some_and(|slot| !state_includes(checkpoint.slot, slot, gloas)) {
             warn!(
                 checkpoint = %checkpoint.id,
                 slot = checkpoint.slot,
-                published,
-                "history checkpoint is older than the newest publication; waiting for a later one"
+                completed,
+                "history checkpoint is older than the last publication; waiting for a later one"
             );
             return Ok(());
         }
-        let end = proven.last().expect("non-empty").end_height as u64;
+        let end = group.last().expect("non-empty").0.end_height as u64;
         self.ask(
             RequestType::Aggregation,
             start,
@@ -599,12 +625,11 @@ impl Service {
         else {
             return Ok(());
         };
-        let guest = metis_aggregation::SettlementPublicValues::abi_decode(
-            request
-                .public_values
-                .as_deref()
-                .context("aggregation without public values")?,
-        )?;
+        let committed = request
+            .public_values
+            .as_deref()
+            .context("aggregation without public values")?;
+        let guest = metis_aggregation::SettlementPublicValues::abi_decode(committed)?;
         let claim = settlement_claim(&guest);
         if StateAnchor::from(guest.parent.clone()) != *anchor {
             warn!(
@@ -621,23 +646,19 @@ impl Service {
             return Ok(());
         }
 
-        // The bytes the settlement will verify the proof over: its own
-        // identity and current anchor, the claim and the named configuration's
-        // values.
+        // The bytes the settlement will hand its range verifier: its own
+        // identity and current anchor, and the claim.
         let values = IL1Settlement::new(ctx.settlement_address, &ctx.l1)
-            .proofPublicValues(ctx.config.proof_config_name, claim.clone())
+            .proofPublicValues(claim.clone())
             .call()
             .await?;
         let proof = match &self.pinner {
             // Mock: there is no proof. The development verifier accepts
-            // pinned pairs only, whatever the configuration holds.
+            // pinned pairs only.
             Some(pinner) => {
+                check_submission(committed, &values, None)?;
                 let proof = Bytes::from(keccak256(&values).to_vec());
-                let verifier = IL1Settlement::new(ctx.settlement_address, &ctx.l1)
-                    .rangeVerifier()
-                    .call()
-                    .await?;
-                let fixtures = IDevelopmentProofFixtures::new(verifier, pinner);
+                let fixtures = IDevelopmentProofFixtures::new(ctx.verifier, pinner);
                 if !fixtures
                     .verify(values.clone(), proof.clone())
                     .call()
@@ -653,13 +674,15 @@ impl Service {
                 }
                 proof
             }
-            // A real proof verifies only over the bytes the guest committed.
+            // A real proof verifies only over the bytes the guest committed,
+            // which the range verifier rebuilds from the settlement's values,
+            // the settlement's address and its own pinned values.
             None => {
-                ensure!(
-                    values.as_ref() == guest.abi_encode().as_slice(),
-                    "the settlement would verify other public values than the proof commits: \
-                     another network, instance, settlement, profile, parent anchor or proof configuration"
-                );
+                let rebuilt = IZirenRangeVerifier::new(ctx.verifier, &ctx.l1)
+                    .proofValues(ctx.settlement_address, values.clone())
+                    .call()
+                    .await?;
+                check_submission(committed, &values, Some(&rebuilt))?;
                 Bytes::from(onchain_proof(
                     request
                         .proof
@@ -669,7 +692,7 @@ impl Service {
             }
         };
         let contract = IL1Settlement::new(ctx.settlement_address, &self.sender);
-        let call = contract.acceptRange(ctx.config.proof_config_name, claim, proof);
+        let call = contract.acceptRange(claim, proof);
         call.call().await.context("acceptRange would revert")?;
         let receipt = call.send().await?.get_receipt().await?;
         ensure!(
@@ -683,19 +706,14 @@ impl Service {
     }
 }
 
-/// Split heights `start..=end` of a Batch into state proofs of at most `size` heights.
-/// Length of the leading run of `manifests` (`abi.encode(BatchManifest)`, in
-/// height order) with the source protocol profile of the first: the Batches
-/// one settlement can hold, by the boundary the aggregation guest enforces.
-pub fn same_source_prefix(manifests: &[&[u8]]) -> Result<usize> {
-    let mut first = None;
-    for (i, manifest) in manifests.iter().enumerate() {
-        let source = metis_da::Manifest::abi_decode(manifest)?.sourceProtocolProfileId;
-        if *first.get_or_insert(source) != source {
-            return Ok(i);
-        }
-    }
-    Ok(manifests.len())
+/// Length of the leading run of `profiles` (the source protocol profiles of
+/// Batches in height order) equal to the first: the Batches one settlement
+/// can hold, by the boundary the aggregation guest enforces.
+pub fn same_source_prefix(profiles: &[B256]) -> usize {
+    profiles
+        .iter()
+        .position(|profile| *profile != profiles[0])
+        .unwrap_or(profiles.len())
 }
 
 /// Whether the L1 state the checkpoint at slot `checkpoint` proves holds what
@@ -710,6 +728,7 @@ pub fn state_includes(checkpoint: u64, slot: u64, gloas_slot: u64) -> bool {
     }
 }
 
+/// Split heights `start..=end` of a Batch into range proofs of at most `size` heights.
 pub fn state_ranges(start: u64, end: u64, size: u64) -> Vec<(u64, u64)> {
     let size = size.max(1);
     let mut out = Vec::new();
@@ -722,7 +741,7 @@ pub fn state_ranges(start: u64, end: u64, size: u64) -> Vec<(u64, u64)> {
     out
 }
 
-/// The encoded History Facts a completed state request stored.
+/// The encoded History Facts a completed range request stored.
 fn request_facts(r: &Request) -> Result<Vec<Vec<u8>>> {
     let facts: Vec<String> = serde_json::from_value(r.facts.clone().unwrap_or_default())?;
     Ok(facts
@@ -731,7 +750,6 @@ fn request_facts(r: &Request) -> Result<Vec<Vec<u8>>> {
         .collect::<Result<Vec<_>, _>>()?)
 }
 
-/// Build the input of `request`, prove it and store the result.
 /// Marks an error of building a proof's input: the L1 or Metis node did not
 /// serve what the input needs, for example state it has pruned. Such a
 /// failure is retried without counting against `MAX_ATTEMPTS`, and the next
@@ -747,17 +765,30 @@ impl std::fmt::Display for InputUnavailable {
 
 impl std::error::Error for InputUnavailable {}
 
+/// Whether a failure to build an input is retried without being counted.
+/// A height the node holds without signatures stays so: that failure counts,
+/// and the request stops being asked after `MAX_ATTEMPTS`.
+fn retried_uncounted(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<SignedRecordUnavailable>().is_none()
+}
+
+/// Build the input of `request`, prove it and store the result.
 async fn prove(ctx: Arc<Shared>, request: Request) -> Result<()> {
     let started = std::time::Instant::now();
-    let (stdin, facts, subproofs) = input(&ctx, &request)
-        .await
-        .map_err(|e| e.context(InputUnavailable))?;
+    let (stdin, facts, subproofs) = input(&ctx, &request).await.map_err(|e| {
+        if retried_uncounted(&e) {
+            e.context(InputUnavailable)
+        } else {
+            e
+        }
+    })?;
     prove_input(ctx, request, started, stdin, facts, subproofs).await
 }
 
 async fn input(ctx: &Shared, request: &Request) -> Result<Input> {
     Ok(match request.req_type {
         RequestType::Da => (da_stdin(ctx, request).await?, None, vec![]),
+        RequestType::Signature => (signature_stdin(ctx, request).await?, None, vec![]),
         RequestType::State => {
             let (stdin, facts) = state_stdin(ctx, request).await?;
             (stdin, Some(facts), vec![])
@@ -769,9 +800,9 @@ async fn input(ctx: &Shared, request: &Request) -> Result<Input> {
     })
 }
 
-/// A proof's stdin, the facts a state proof stores, and an aggregation's
-/// subproofs.
-type Input = (ZKMStdin, Option<serde_json::Value>, Vec<(Vec<u8>, bool)>);
+/// A proof's stdin, the facts a range proof stores, and an aggregation's
+/// sub-proofs.
+type Input = (ZKMStdin, Option<serde_json::Value>, Vec<(Vec<u8>, Sub)>);
 
 async fn prove_input(
     ctx: Arc<Shared>,
@@ -779,7 +810,7 @@ async fn prove_input(
     started: std::time::Instant,
     stdin: ZKMStdin,
     facts: Option<serde_json::Value>,
-    subproofs: Vec<(Vec<u8>, bool)>,
+    subproofs: Vec<(Vec<u8>, Sub)>,
 ) -> Result<()> {
     ctx.db
         .set_witnessgen_duration(request.id, started.elapsed().as_millis() as u64)
@@ -799,6 +830,7 @@ async fn prove_input(
     let req_type = request.req_type;
     let proved = tokio::task::spawn_blocking(move || match req_type {
         RequestType::Da => prover.prove_compressed(&prover.da, stdin),
+        RequestType::Signature => prover.prove_compressed(&prover.signature, stdin),
         RequestType::State => prover.prove_compressed(&prover.range, stdin),
         RequestType::Aggregation => prover.prove_aggregation(stdin, &subproofs),
     })
@@ -820,28 +852,41 @@ async fn prove_input(
 async fn da_stdin(ctx: &Shared, request: &Request) -> Result<ZKMStdin> {
     let id = request.batch_ids()[0];
     let b = ctx.db.batch(id).await?;
-    let manifest = metis_da::Manifest::abi_decode(&b.manifest)?;
     let pubs = ctx.db.publications(id).await?;
-    let blobs = ctx
-        .beacon
-        .batch_blobs(&manifest.blobVersionedHashes, &pubs)
-        .await?;
-    let instance = ctx.settlement.instance.0;
-    let input = metis_da::DaInput {
-        kzg: metis_da::kzg_witness(&b.manifest, instance, &blobs)?,
-        manifest: b.manifest.clone(),
-        settlement_instance: instance,
-        block_id_domain: BLOCK_ID_DOMAIN.0,
-        blobs,
-    };
-    // Admission: the Batch must verify natively before proving.
-    metis_da::verify(&input).context("Batch rejected by the native DA check")?;
+    let done =
+        published(b.blob_count as u32, &pubs)?.context("the Batch is not published in full")?;
+    let blobs = ctx.beacon.batch_blobs(&done.hashes, &pubs).await?;
+    let instance = ctx.settlement.instance;
+    let input = tokio::task::spawn_blocking(move || {
+        let input = inputs::da_input(b.manifest, instance, &done.hashes, blobs)?;
+        // Admission: the Batch must verify natively before proving.
+        metis_da::verify(&input).context("Batch rejected by the native DA check")?;
+        anyhow::Ok(input)
+    })
+    .await??;
+    Ok(inputs::da_stdin(input))
+}
+
+async fn signature_stdin(ctx: &Shared, request: &Request) -> Result<ZKMStdin> {
+    let id = request.batch_ids()[0];
+    let b = ctx.db.batch(id).await?;
+    let manifest = metis_da::Manifest::abi_decode(&b.manifest)?;
+    let records = inputs::batch_records(&ctx.rpc, &manifest).await?;
+    let input = inputs::signature_input(&manifest, &records)?;
+    // Admission: every signature must verify natively, for the journal the
+    // Manifest gives.
+    let journal = tokio::task::spawn_blocking({
+        let input = input.clone();
+        move || metis_signature::verify(&input)
+    })
+    .await?
+    .context("signatures rejected by the native check")?;
+    ensure!(
+        journal[..] == input.journal[..],
+        "signature journal differs from the Batch's"
+    );
     let mut stdin = ZKMStdin::new();
-    stdin.write(&input.settlement_instance);
-    stdin.write(&input.block_id_domain);
-    stdin.write_vec(input.manifest);
-    stdin.write_vec(input.blobs);
-    stdin.write_vec(input.kzg);
+    stdin.write(&input);
     Ok(stdin)
 }
 
@@ -887,38 +932,31 @@ async fn state_stdin(ctx: &Shared, request: &Request) -> Result<(ZKMStdin, serde
     Ok((stdin, facts))
 }
 
-/// The aggregation input and, in the guest's order, the sub-proofs (DA
-/// proofs, then state proofs; `true` marks a DA proof).
+/// The aggregation input and, in the guest's order, the sub-proofs: every
+/// DA proof, then every signature proof, then every range proof.
 async fn aggregation_stdin(
     ctx: &Shared,
     request: &Request,
-) -> Result<(ZKMStdin, Vec<(Vec<u8>, bool)>)> {
+) -> Result<(ZKMStdin, Vec<(Vec<u8>, Sub)>)> {
     let c = &ctx.prover;
     let after = request.start_height as u64 - 1;
-    let commitments = Commitments {
-        da_vkey: metis_aggregation::vkey_commitment(&c.da.vkey_words()),
-        range_vkey: metis_aggregation::vkey_commitment(&c.range.vkey_words()),
-        aggregation_vkey: c.aggregation.vkey_bytes32(),
-        rollup_config_hash: ctx.rollup.hash(),
-    };
-    let da = ctx
-        .db
-        .live_requests(RequestType::Da, after, &commitments)
-        .await?;
-    let state = ctx
-        .db
-        .live_requests(RequestType::State, after, &commitments)
-        .await?;
+    let live = |t| ctx.db.live_requests(t, after, &ctx.commitments);
+    let da = live(RequestType::Da).await?;
+    let signature = live(RequestType::Signature).await?;
+    let state = live(RequestType::State).await?;
     let complete = |r: &&Request| r.status == RequestStatus::Complete;
-    let mut input = AggregationInput {
-        da_vkey: c.da.vkey_words(),
-        range_vkey: c.range.vkey_words(),
-        da: vec![],
-        ranges: vec![],
-        facts: vec![],
-        history: Default::default(),
-        settlement: ctx.config.settlement_address.into(),
-        publications: Default::default(),
+    let proven = |r: &Request, what: &str| -> Result<Proven> {
+        Ok(Proven {
+            public_values: r
+                .public_values
+                .clone()
+                .with_context(|| format!("{what} proof without public values"))?,
+            proof: r
+                .proof
+                .clone()
+                .with_context(|| format!("{what} proof missing"))?,
+            facts: vec![],
+        })
     };
     let checkpoint = B256::from(
         request
@@ -928,37 +966,45 @@ async fn aggregation_stdin(
             .transpose()?
             .context("aggregation without checkpoint")?,
     );
-    let mut da_proofs = Vec::new();
-    let mut state_proofs = Vec::new();
+    let mut batches = Vec::new();
     for id in request.batch_ids() {
         let ids = [id];
-        let d = da
-            .iter()
-            .filter(complete)
-            .find(|r| r.batch_ids() == ids)
-            .context("missing DA proof")?;
-        input.da.push(
-            d.public_values
-                .clone()
-                .context("DA proof without public values")?,
-        );
-        da_proofs.push((d.proof.clone().context("DA proof missing")?, true));
+        let of = |requests: &[Request], what: &str| -> Result<Proven> {
+            let r = requests
+                .iter()
+                .filter(complete)
+                .find(|r| r.batch_ids() == ids)
+                .with_context(|| format!("missing {what} proof"))?;
+            proven(r, what)
+        };
         let mut ranges: Vec<&Request> = state
             .iter()
             .filter(complete)
             .filter(|r| r.batch_ids() == ids)
             .collect();
         ranges.sort_by_key(|r| r.start_height);
-        for r in ranges {
-            input.ranges.push(
-                r.public_values
-                    .clone()
-                    .context("state proof without public values")?,
-            );
-            input.facts.push(request_facts(r)?);
-            state_proofs.push((r.proof.clone().context("state proof missing")?, false));
-        }
+        batches.push(BatchProofs {
+            da: of(&da, "DA")?,
+            signature: of(&signature, "signature")?,
+            ranges: ranges
+                .into_iter()
+                .map(|r| {
+                    Ok(Proven {
+                        facts: request_facts(r)?,
+                        ..proven(r, "range")?
+                    })
+                })
+                .collect::<Result<_>>()?,
+        });
     }
+    let keys = ChildKeys {
+        da: c.da.vkey_words(),
+        signature: c.signature.vkey_words(),
+        range: c.range.vkey_words(),
+    };
+    let (mut input, subproofs) =
+        inputs::aggregation_parts(&keys, ctx.config.settlement_address, batches);
+
     // The L1 history the facts are authenticated with, under the checkpoint.
     let mut merged: Vec<&[u8]> = input.facts.iter().flatten().map(Vec::as_slice).collect();
     merged.sort_unstable();
@@ -979,43 +1025,20 @@ async fn aggregation_stdin(
     )
     .await
     .context("history witness")?;
-    // The registrations and publications of the Batches, in the state of the
-    // checkpoint's execution block.
+    // The published bitmaps of the Batches, in the state of the checkpoint's
+    // execution block.
     let number =
         crate::history::block_number(&ctx.l1, input.history.checkpoint.execution.into()).await?;
-    let mut published = Vec::new();
-    for id in request.batch_ids() {
-        let b = ctx.db.batch(id).await?;
-        let manifest = metis_da::Manifest::abi_decode(&b.manifest)?;
-        // Only what that block's state holds.
-        let pubs: Vec<_> = ctx
-            .db
-            .publications(id)
-            .await?
-            .into_iter()
-            .filter(|p| p.l1_block_number as u64 <= number)
-            .collect();
-        let chosen = cover(&manifest.blobVersionedHashes, &pubs)
-            .context("publications at the checkpoint block do not cover the Batch")?;
-        published.push(crate::publications::Published {
-            batch_id: id,
-            manifest: b.manifest,
-            publications: chosen
-                .iter()
-                .map(|p| {
-                    (
-                        B256::from_slice(&p.publication_id),
-                        p.versioned_hashes.len() as u32,
-                    )
-                })
-                .collect(),
-        });
-    }
-    input.publications =
-        crate::publications::witness(&ctx.l1, ctx.config.settlement_address, number, &published)
-            .await
-            .context("publication witness")?;
-    // Admission: the sub-proofs must join up before the expensive proof.
+    input.publications = crate::publications::witness(
+        &ctx.l1,
+        ctx.config.settlement_address,
+        number,
+        &request.batch_ids(),
+    )
+    .await
+    .context("publication witness")?;
+    // Admission: the sub-proofs must join up, and every Batch be published
+    // in full in that state, before the expensive proof.
     let expected = aggregate(&input, |_, _| {}).context("sub-proofs do not aggregate")?;
     ensure!(
         expected.historyCheckpointID == checkpoint,
@@ -1023,8 +1046,7 @@ async fn aggregation_stdin(
     );
     let mut stdin = ZKMStdin::new();
     stdin.write(&input);
-    da_proofs.extend(state_proofs);
-    Ok((stdin, da_proofs))
+    Ok((stdin, subproofs))
 }
 
 #[cfg(test)]
@@ -1046,34 +1068,15 @@ mod tests {
 
     #[test]
     fn a_settlement_group_ends_at_a_source_profile_change() {
-        use alloy_sol_types::SolValue;
-        let manifest = |source: u8| {
-            metis_da::Manifest {
-                networkInstanceId: B256::ZERO,
-                settlementProfileId: B256::ZERO,
-                sourceProtocolProfileId: B256::repeat_byte(source),
-                daCodecVersion: 1,
-                startHeight: 1,
-                endHeight: 1,
-                parentBlockId: B256::ZERO,
-                lastBlockId: B256::ZERO,
-                replayCommitment: B256::ZERO,
-                encodedLength: 1,
-                blobVersionedHashes: vec![B256::ZERO],
-            }
-            .abi_encode()
-        };
         let of = |sources: &[u8]| {
-            let manifests: Vec<Vec<u8>> = sources.iter().map(|s| manifest(*s)).collect();
-            let manifests: Vec<&[u8]> = manifests.iter().map(Vec::as_slice).collect();
-            same_source_prefix(&manifests).unwrap()
+            let profiles: Vec<B256> = sources.iter().map(|s| B256::repeat_byte(*s)).collect();
+            same_source_prefix(&profiles)
         };
         assert_eq!(of(&[]), 0);
         assert_eq!(of(&[1]), 1);
         assert_eq!(of(&[1, 1, 1]), 3);
         assert_eq!(of(&[1, 1, 2, 2]), 2);
         assert_eq!(of(&[1, 2, 1]), 1);
-        assert!(same_source_prefix(&[b"not a manifest"]).is_err());
     }
 
     #[test]
@@ -1099,47 +1102,14 @@ mod tests {
         assert_eq!(BLOCK_ID_DOMAIN, profile);
     }
 
+    /// A height without a signed record is a counted failure; anything else
+    /// that keeps an input from being built is retried.
     #[test]
-    fn claim_is_what_the_settlement_cannot_derive() {
-        let anchor = |h: u64| metis_aggregation::StateAnchor {
-            consensusHeight: h,
-            consensusBlockID: B256::repeat_byte(h as u8),
-            consensusStateRoot: B256::repeat_byte(2),
-            executionHeight: h,
-            executionBlockHash: B256::repeat_byte(3),
-            executionStateRoot: B256::repeat_byte(4),
-            outbox: metis_aggregation::OutboxCheckpoint {
-                present: true,
-                identity: B256::repeat_byte(5),
-                root: B256::repeat_byte(6),
-                count: 7,
-            },
-        };
-        let guest = metis_aggregation::SettlementPublicValues {
-            network: B256::repeat_byte(0x10),
-            instance: B256::repeat_byte(0x11),
-            settlement: alloy_primitives::Address::repeat_byte(0x19),
-            profile: B256::repeat_byte(0x12),
-            batch: B256::repeat_byte(0x13),
-            replay: B256::repeat_byte(0x14),
-            historyCheckpointID: B256::repeat_byte(0x15),
-            rollupConfigHash: B256::repeat_byte(0x16),
-            rangeVkeyCommitment: B256::repeat_byte(0x17),
-            daVkeyCommitment: B256::repeat_byte(0x18),
-            parent: anchor(9),
-            post: anchor(20),
-        };
-        let claim = settlement_claim(&guest);
-        // Same encoding as Metis's `SettlementClaim` built field by field.
-        let expected = (
-            guest.batch,
-            guest.replay,
-            guest.historyCheckpointID,
-            StateAnchor::from(guest.post.clone()),
-        )
-            .abi_encode_params();
-        assert_eq!(claim.abi_encode(), expected);
-        assert_eq!(claim.abi_encode().len(), 13 * 32);
-        assert_eq!(metis_aggregation::StateAnchor::from(claim.post), guest.post);
+    fn a_missing_signed_record_is_not_retried_forever() {
+        let missing = anyhow::Error::new(SignedRecordUnavailable { height: 7 })
+            .context("building the signature input");
+        assert!(!retried_uncounted(&missing));
+        assert!(missing.root_cause().to_string().contains("height 7"));
+        assert!(retried_uncounted(&anyhow::anyhow!("connection refused")));
     }
 }

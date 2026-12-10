@@ -16,6 +16,10 @@ name = "execute-range"
 path = "bin/execute_range.rs"
 
 [[bin]]
+name = "execute-signature"
+path = "bin/execute_signature.rs"
+
+[[bin]]
 name = "execute-aggregation"
 path = "bin/execute_aggregation.rs"
 
@@ -24,10 +28,15 @@ metis-da = { path = "../crates/da", features = ["prove"] }
 metis-da-blob = { workspace = true }
 metis-aggregation = { path = "../crates/aggregation", features = ["witness"] }
 metis-range = { path = "../crates/range", features = ["archive"] }
+metis-signature = { path = "../crates/signature" }
+metis-protocol = { workspace = true }
 alloy-primitives = { version = "1", default-features = false }
 alloy-sol-types = { version = "1", default-features = false }
 anyhow = { workspace = true }
 bincode = "1.3.3"
+flate2 = "1"
+ssz = { package = "ethereum_ssz", version = "0.10" }
+tree_hash = "0.12"
 serde_json = { workspace = true }
 zkm-core-executor = { workspace = true }
 zkm-pcs = { workspace = true }

@@ -209,9 +209,10 @@ cargo run --release -p metis-host --bin execute-aggregation -- \
 ```
 
 `execute-aggregation <elf> <batches> <ranges per Batch> [L1 blocks] [first
-Gloas slot] [blobs per Batch] [blobs per transaction] [other slots] [other
-accounts]` builds a consistent
-synthetic settlement of 30-height Batches and checks the committed bytes
+Gloas slot] [blobs per Batch] [other slots] [other accounts]` builds a
+consistent synthetic settlement of 30-height Batches, each with one DA
+proof, one signature proof and a full `publishedBitmap`, and checks the
+committed bytes
 against `metis_aggregation::aggregate`. Sub-proofs are not verified: deferred
 proof verification is off. Native tests: `cargo test -p metis-aggregation`.
 
