@@ -1142,7 +1142,7 @@ fn a_failed_sub_proof_aborts() {
 }
 
 /// The Rust struct encodes as `abi.encode` of metis `SettlementProofValues`
-/// (`ZirenRangeVerifier.sol`); the same vector and hash are pinned in metis
+/// (`SettlementRange.sol`); the same vector and hash are pinned in metis
 /// `testProofValuesMatchAggregationProgram`.
 #[test]
 fn settlement_public_values_abi() {

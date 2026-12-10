@@ -14,8 +14,8 @@ use crate::{
     blobs::Beacon,
     config::Config,
     contracts::{
-        IDevelopmentProofFixtures, IL1Settlement, IZirenRangeVerifier, Programs, StateAnchor,
-        check_adapter, check_submission, settlement_claim,
+        IDevelopmentProofFixtures, IL1Settlement, Programs, ProofConfig, StateAnchor,
+        check_proof_config, check_submission, settlement_claim,
     },
     db::{Batch, Commitments, Db, Request, RequestMode, RequestStatus, RequestType},
     inputs::{
@@ -58,8 +58,8 @@ struct Shared {
     l1: DynProvider,
     settlement_address: Address,
     registry: Address,
-    /// `L1Settlement.rangeVerifier()`: the Ziren range verifier, or in mock
-    /// mode Metis's development fixtures.
+    /// `L1Settlement.rangeVerifier()`: the Ziren verifier, or in mock mode
+    /// Metis's development fixtures.
     verifier: Address,
     commitments: Commitments,
 }
@@ -97,24 +97,23 @@ impl From<&Commitments> for Programs {
     }
 }
 
-/// What the Ziren range verifier at `verifier` pins, and its profile.
-pub async fn adapter_programs(l1: &DynProvider, verifier: Address) -> Result<(Programs, B256)> {
-    let adapter = IZirenRangeVerifier::new(verifier, l1);
+/// The proof configuration the settlement accepts under `name`, zero values
+/// if none, and the L1 timestamp from which it stops accepting it, zero for
+/// no retirement time.
+pub async fn proof_config(
+    l1: &DynProvider,
+    settlement: Address,
+    name: B256,
+) -> Result<(ProofConfig, u64)> {
+    let contract = IL1Settlement::new(settlement, l1);
     let read = async {
         anyhow::Ok((
-            Programs {
-                aggregation_vkey: adapter.aggregationVkey().call().await?,
-                range_vkey: adapter.rangeVkeyCommitment().call().await?,
-                da_vkey: adapter.daVkeyCommitment().call().await?,
-                signature_vkey: adapter.signatureVkeyCommitment().call().await?,
-                rollup_config_hash: adapter.configHash().call().await?,
-            },
-            adapter.profileID().call().await?,
+            contract.proofConfigs(name).call().await?,
+            contract.proofConfigRetiresAt(name).call().await?,
         ))
     };
-    read.await.with_context(|| {
-        format!("the settlement's range verifier {verifier} is not a Ziren range verifier")
-    })
+    read.await
+        .with_context(|| format!("reading proof configuration {name} of settlement {settlement}"))
 }
 
 impl Service {
@@ -197,17 +196,29 @@ impl Service {
             aggregation_vkey = %commitments.aggregation_vkey,
             rollup_config_hash = %commitments.rollup_config_hash,
             range_verifier = %verifier,
+            proof_config = %config.proof_config_name,
             "programs set up"
         );
-        // The settlement's range verifier is a Ziren adapter that verifies a
-        // proof of one aggregation key over one rollup config hash and three
-        // child key commitments, all immutable, so a proof under any other
-        // would be rejected. Mock mode makes no proof: its settlement's
-        // verifier is the development fixtures contract, which accepts pinned
-        // pairs and has none of these values.
-        if config.backend != Backend::Mock {
-            let (pinned, profile) = adapter_programs(&l1, verifier).await?;
-            check_adapter(&(&commitments).into(), &pinned, profile, settlement.profile)?;
+        // L1Settlement verifies a proof of the named configuration's
+        // aggregation key over that configuration's rollup config hash and
+        // three child key commitments, so a proof under any other would be
+        // rejected. Mock mode makes no proof: its settlement's verifier is the
+        // development fixtures contract, which accepts pinned pairs whatever
+        // the configuration holds, as long as the name is accepted.
+        let (stored, retires_at) =
+            proof_config(&l1, config.settlement_address, config.proof_config_name).await?;
+        check_proof_config(
+            &(&commitments).into(),
+            &stored,
+            config.proof_config_name,
+            config.backend != Backend::Mock,
+        )?;
+        if retires_at != 0 {
+            warn!(
+                proof_config = %config.proof_config_name,
+                retires_at,
+                "the proof configuration is being replaced: the settlement rejects proofs under it from this L1 timestamp"
+            );
         }
 
         let db = Db::connect(&config.database_url, chain_id, config.settlement_address).await?;
@@ -646,17 +657,19 @@ impl Service {
             return Ok(());
         }
 
-        // The bytes the settlement will hand its range verifier: its own
-        // identity and current anchor, and the claim.
+        // The bytes the settlement will verify the proof over: its own
+        // identity and current anchor, the claim and the named configuration's
+        // values.
+        let name = ctx.config.proof_config_name;
         let values = IL1Settlement::new(ctx.settlement_address, &ctx.l1)
-            .proofPublicValues(claim.clone())
+            .proofPublicValues(name, claim.clone())
             .call()
             .await?;
         let proof = match &self.pinner {
             // Mock: there is no proof. The development verifier accepts
-            // pinned pairs only.
+            // pinned pairs only, whatever the configuration holds.
             Some(pinner) => {
-                check_submission(committed, &values, None)?;
+                check_submission(committed, &values, false)?;
                 let proof = Bytes::from(keccak256(&values).to_vec());
                 let fixtures = IDevelopmentProofFixtures::new(ctx.verifier, pinner);
                 if !fixtures
@@ -674,15 +687,9 @@ impl Service {
                 }
                 proof
             }
-            // A real proof verifies only over the bytes the guest committed,
-            // which the range verifier rebuilds from the settlement's values,
-            // the settlement's address and its own pinned values.
+            // A real proof verifies only over the bytes the guest committed.
             None => {
-                let rebuilt = IZirenRangeVerifier::new(ctx.verifier, &ctx.l1)
-                    .proofValues(ctx.settlement_address, values.clone())
-                    .call()
-                    .await?;
-                check_submission(committed, &values, Some(&rebuilt))?;
+                check_submission(committed, &values, true)?;
                 Bytes::from(onchain_proof(
                     request
                         .proof
@@ -692,7 +699,7 @@ impl Service {
             }
         };
         let contract = IL1Settlement::new(ctx.settlement_address, &self.sender);
-        let call = contract.acceptRange(claim, proof);
+        let call = contract.acceptRange(name, claim, proof);
         call.call().await.context("acceptRange would revert")?;
         let receipt = call.send().await?.get_receipt().await?;
         ensure!(

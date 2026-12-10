@@ -25,6 +25,15 @@ pub struct Config {
     /// L1Settlement (proxy) address.
     #[arg(long, env = "SETTLEMENT_ADDRESS")]
     pub settlement_address: Address,
+    /// Name of the L1Settlement proof configuration the proofs are made
+    /// under (`proofConfigs`). Default: `keccak256("metis_genesis_proof_config")`,
+    /// the one the settlement was initialized with.
+    #[arg(
+        long,
+        env = "PROOF_CONFIG_NAME",
+        default_value = "0x7b383cec87cdea6abe9be26a5b186c2e26b823b8cc0dcbf47c3b5e66480b3806"
+    )]
+    pub proof_config_name: B256,
     /// First L1 block to scan (the settlement deployment block).
     #[arg(long, env = "L1_START_BLOCK", default_value_t = 0)]
     pub l1_start_block: u64,
@@ -161,12 +170,16 @@ mod tests {
         assert_eq!(config.signature_elf, PathBuf::from("/elfs/signature"));
     }
 
-    /// The settlement names its range verifier itself: there is no proof
-    /// configuration to select.
     #[test]
-    fn there_is_no_proof_configuration_name() {
-        let with = REQUIRED.into_iter().chain(["--proof-config-name=0x01"]);
-        assert!(Config::try_parse_from(with).is_err());
+    fn default_proof_config_name_is_the_genesis_one() {
+        let config = Config::try_parse_from(REQUIRED).unwrap();
+        assert_eq!(
+            config.proof_config_name,
+            alloy_primitives::keccak256("metis_genesis_proof_config")
+        );
+        let name = format!("--proof-config-name={}", B256::repeat_byte(7));
+        let config = Config::try_parse_from(REQUIRED.into_iter().chain([name.as_str()])).unwrap();
+        assert_eq!(config.proof_config_name, B256::repeat_byte(7));
     }
 
     #[test]

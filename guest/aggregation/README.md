@@ -4,7 +4,8 @@ One Ziren proof per settlement. It verifies the DA proofs and the signature
 proofs of m >= 1 contiguous Batches and the range proofs covering them,
 checks that they join up and that every blob of every Batch is published in
 the settlement's storage, and commits the `SettlementProofValues` that Metis
-`ZirenRangeVerifier` rebuilds for `L1Settlement.acceptRange`.
+`L1Settlement.acceptRange` rebuilds from the claim, its own state and the
+named proof configuration.
 
 > **Not production-ready.**
 >
@@ -166,7 +167,7 @@ Tested on synthetic tries and on `eth_getProof` responses of anvil.
 
 ## Output
 
-`abi.encode` of Metis `SettlementProofValues` (`ZirenRangeVerifier.sol`; `SettlementPublicValues` here), 992 bytes:
+`abi.encode` of Metis `SettlementProofValues` (`SettlementRange.sol`; `SettlementPublicValues` here), 992 bytes:
 
 | Field | Value |
 | --- | --- |

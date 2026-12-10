@@ -1,9 +1,9 @@
 //! The Metis aggregation guest: joins the DA proofs and signature proofs of
 //! m >= 1 contiguous Batches and the range proofs covering them into one
 //! settlement proof whose public values are
-//! `abi.encode(SettlementPublicValues)`, the bytes the Ziren range verifier
-//! adapter of Metis `L1Settlement.acceptRange` verifies the proof over
-//! (`SettlementProofValues` of `ZirenRangeVerifier.sol`).
+//! `abi.encode(SettlementPublicValues)`, the bytes Metis
+//! `L1Settlement.acceptRange` verifies the proof over
+//! (`SettlementProofValues` of `SettlementRange.sol`).
 //!
 //! It verifies the sub-proofs in this order: every DA proof in Batch order,
 //! then every signature proof in Batch order, then every range proof in
@@ -41,7 +41,7 @@
 //!
 //! What is committed as given: the settlement profile, which the range
 //! proofs carry and `L1Settlement` supplies from its own storage, and the
-//! settlement address, which the verifier adapter supplies as its caller.
+//! settlement address, which `L1Settlement` supplies as its own.
 //!
 //! The source protocol profile of a Batch is not checked against the
 //! settlement's schedule here: the range guest replays every record under the
@@ -92,7 +92,7 @@ sol! {
 
     /// The aggregation guest's public values, committed as
     /// `abi.encode(SettlementPublicValues)`; field for field metis
-    /// `SettlementProofValues` (`ZirenRangeVerifier.sol`): thirteen fields,
+    /// `SettlementProofValues` (`SettlementRange.sol`): thirteen fields,
     /// 31 words.
     #[derive(Debug, PartialEq, Eq)]
     struct SettlementPublicValues {

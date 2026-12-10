@@ -89,7 +89,7 @@ impl Program {
         self.vk.hash_u32()
     }
 
-    /// The on-chain program key (BN254 hash), as `aggregationVkey` of Metis `ZirenRangeVerifier`.
+    /// The on-chain program key (BN254 hash), as `aggregationVkey` of a Metis `ProofConfig`.
     pub fn vkey_bytes32(&self) -> B256 {
         self.vk.bytes32().parse().expect("bytes32 is hex")
     }
