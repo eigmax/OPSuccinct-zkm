@@ -3759,10 +3759,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[patch.unused]]
-name = "metis-execution-stf"
-version = "0.1.0"
-
-[[patch.unused]]
 name = "alloy-primitives"
 version = "1.4.1"
 source = "git+https://github.com/ziren-patches/core.git?branch=patch-alloy-primitives-1.4.1-ziren-v2.0.0#f9b391a20c4839658ca1a2e84f0db7c29fe002e5"
