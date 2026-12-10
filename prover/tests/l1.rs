@@ -116,7 +116,7 @@ fn tool(name: &str) -> Option<PathBuf> {
 }
 
 fn artifacts() -> Option<PathBuf> {
-    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../metis-v2/contracts/out");
+    let out = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../metis/contracts/out");
     out.join("L1Settlement.sol/L1Settlement.json")
         .exists()
         .then_some(out)
@@ -268,7 +268,7 @@ async fn header(l1: &DynProvider, number: u64) -> Header {
 async fn settlement_on_anvil() {
     let (Some(anvil_bin), Some(cast), Some(out)) = (tool("anvil"), tool("cast"), artifacts())
     else {
-        eprintln!("skipped: needs anvil, cast and ../metis-v2/contracts/out");
+        eprintln!("skipped: needs anvil, cast and ../metis/contracts/out");
         return;
     };
     let node = anvil(&anvil_bin).await;

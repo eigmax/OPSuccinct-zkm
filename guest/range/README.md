@@ -10,7 +10,7 @@ It commits `RangePublicValues` for the [aggregation guest](../aggregation/).
 
 > **Not production-ready.**
 >
-> - Both `Cargo.toml` files patch the Metis crates to a local `../metis-v2`
+> - Both `Cargo.toml` files patch the Metis crates to a local `../metis`
 >   checkout of the multi-Batch settlement branch.
 > - A range proof does not show that its L1 sources are finalized, nor that
 >   its records are signed. It is sound only with the aggregation guest, which

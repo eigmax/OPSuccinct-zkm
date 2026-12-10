@@ -162,7 +162,7 @@ mod tests {
     #[test]
     fn capacity_batch_verifies_natively() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../metis-v2/spec/testvectors/settlement-capacity/history.tar.gz");
+            .join("../../metis/spec/testvectors/settlement-capacity/history.tar.gz");
         if !path.exists() {
             eprintln!("skipped: {} not found", path.display());
             return;

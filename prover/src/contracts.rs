@@ -433,7 +433,7 @@ pub(crate) mod tests {
     /// Directory of Metis's compiled contracts (`forge build`), if built.
     pub(crate) fn artifacts() -> Option<std::path::PathBuf> {
         let out =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../metis-v2/contracts/out");
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../metis/contracts/out");
         if out.join("L1Settlement.sol/L1Settlement.json").exists() {
             Some(out)
         } else {
