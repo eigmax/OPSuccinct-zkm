@@ -4,8 +4,10 @@
 //! 1. `write(&settlement_instance: [u8; 32])`
 //! 2. `write(&block_id_domain: [u8; 32])`
 //! 3. `write_vec(abi.encode(BatchManifest))`
-//! 4. `write_vec(blobs)`: every blob, 131072 bytes each, in Manifest order
-//! 5. `write_vec(kzg)`: per blob, its 48-byte KZG commitment and the 48-byte
+//! 4. `write_vec(blob_hashes)`: the versioned hash of every blob, 32 bytes
+//!    each, in Batch order
+//! 5. `write_vec(blobs)`: every blob, 131072 bytes each, in the same order
+//! 6. `write_vec(kzg)`: per blob, its 48-byte KZG commitment and the 48-byte
 //!    proof of its evaluation at the blob's challenge
 //!
 //! The byte vectors are read raw rather than through serde, since the blobs
@@ -42,12 +44,14 @@ pub fn main() {
     let settlement_instance = zkm_zkvm::io::read::<[u8; 32]>();
     let block_id_domain = zkm_zkvm::io::read::<[u8; 32]>();
     let manifest = zkm_zkvm::io::read_vec();
+    let blob_hashes = zkm_zkvm::io::read_vec();
     let blobs = zkm_zkvm::io::read_vec();
     let kzg = zkm_zkvm::io::read_vec();
     let input = DaInput {
         manifest,
         settlement_instance,
         block_id_domain,
+        blob_hashes,
         blobs,
         kzg,
     };

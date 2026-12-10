@@ -1,10 +1,10 @@
 # Metis aggregation guest
 
-One Ziren proof per settlement. It verifies
-the DA proofs of m >= 1 contiguous Batches and the range proofs covering them,
-checks that they join up and that every Batch is registered and published in
+One Ziren proof per settlement. It verifies the DA proofs and the signature
+proofs of m >= 1 contiguous Batches and the range proofs covering them,
+checks that they join up and that every blob of every Batch is published in
 the settlement's storage, and commits the `SettlementProofValues` that Metis
-`L1Settlement.acceptRange` verifies.
+`ZirenRangeVerifier` rebuilds for `L1Settlement.acceptRange`.
 
 > **Not production-ready.**
 >
@@ -22,38 +22,58 @@ the settlement's storage, and commits the `SettlementProofValues` that Metis
 | --- | --- |
 | Checks, input and public values | [`crates/aggregation`](../../crates/aggregation/src/lib.rs) |
 | L1 history authentication | [`crates/aggregation/src/history.rs`](../../crates/aggregation/src/history.rs) |
-| Batch registrations and publications | [`crates/aggregation/src/publication.rs`](../../crates/aggregation/src/publication.rs) |
+| Batch publications | [`crates/aggregation/src/publication.rs`](../../crates/aggregation/src/publication.rs) |
 | History witness from node responses | [`crates/aggregation/src/witness.rs`](../../crates/aggregation/src/witness.rs) (feature `witness`) |
 | Guest entrypoint | [`src/main.rs`](src/main.rs) |
 | Execution in the Ziren executor | [`host`](../../host/bin/execute_aggregation.rs) `execute-aggregation` |
 
 ## What it checks
 
-1. **Sub-proofs.** Every DA proof under `da_vkey` and every range proof under
-   `range_vkey`, each with the SHA-256 of its exact public values bytes, which
-   must be the canonical ABI encoding.
-2. **One context.** The same network, settlement instance and settlement
-   profile in every DA and range proof; one rollup config hash across the
-   range proofs.
+1. **Sub-proofs.** In this order: every DA proof under `da_vkey`, every
+   signature proof under `signature_vkey`, every range proof under
+   `range_vkey`, each with the SHA-256 of its exact public values bytes. The
+   DA and range values must be the canonical ABI encoding, a signature journal
+   exactly 208 bytes. There is one signature proof per Batch.
+2. **One context.** The same network and settlement instance in every DA and
+   range proof; one settlement profile and one rollup config hash across the
+   range proofs; one source protocol profile and BlockID domain across the
+   Batches.
 3. **Consecutive Batches.** Each Batch starts at the previous end + 1, and its
    `parentBlockId` is the previous `lastBlockId`.
-4. **Each Batch fully covered.** Its range proofs carry its BatchID. The
+4. **Signed Batches.** The signature journal of a Batch has the DA proof's
+   network, source protocol profile, start and end heights, `parentBlockId`,
+   `lastBlockId` and `authListCommitment`. The journal's signature profile is
+   not compared: the signature program accepts only the one it pins, and its
+   key is committed.
+5. **Each Batch fully covered.** Its range proofs carry its BatchID. The
    first starts at `startHeight` with the accumulator A0 =
-   `keccak256(keccak256("METIS_REPLAY_INIT_V1") ‖ network ‖ start ‖ end ‖ parentBlockId)`
-   and a parent whose BlockID is `parentBlockId`. Each next one starts one
-   height and one accumulator value after the previous one. The last one ends
-   at `endHeight` with the accumulator equal to `replayCommitment` and a
-   post-state whose BlockID is `lastBlockId`. No range proof is left over.
+   `keccak256(keccak256("METIS_REPLAY_INIT_V1") ‖ network ‖ start ‖ end ‖ parentBlockId)`,
+   the obligations commitment Metis `initial_auth_list_commitment(network,
+   source profile, start, end, parentBlockId)`, and a parent whose BlockID is
+   `parentBlockId`. Each next one starts one height after the previous one, at
+   its accumulator and obligations commitment. The last one ends at
+   `endHeight` with the accumulator equal to `replayCommitment`, the
+   obligations commitment equal to `authListCommitment`, and a post-state
+   whose BlockID is `lastBlockId`. No range proof is left over.
 
    The DA guest accumulates the records it decoded from the blobs and the
    range guest those it replayed. Both chains start at A0 and end at
    `replayCommitment`, so the records are the same unless keccak256 collides.
-5. **Continuous state.** Each range proof's post-state equals the next one's
+   Likewise the obligations the range guest derived from the parent roles are
+   the ones the signature guest verified signatures for.
+6. **Continuous state.** Each range proof's post-state equals the next one's
    parent state in every field, across Batch boundaries too.
-6. **L1 history.** Each range proof's facts list is strictly ascending and
+7. **L1 history.** Each range proof's facts list is strictly ascending and
    matches its `historyFactsDigest`, and all range proofs commit the same
    `gloasSlot`. The lists are merged into one sorted set, and every fact of it
    is authenticated under one finalized checkpoint (below).
+8. **Publications.** Every blob of every Batch is published (below).
+
+The source protocol profile needs no schedule here. The range guest computes
+the profile of every height from the rollup configuration and rejects a
+record under another, and the records are the DA proof's. The Batches of one
+settlement must share one source protocol profile; Batches on both sides of a
+profile upgrade settle separately.
 
 ## L1 history
 
@@ -118,75 +138,67 @@ size (about 620 bytes), so about 5 million for 400 L1 blocks below the
 checkpoint and 90 million for a day of them (7,500). From Gloas on, about
 9,600 more per Beacon header, one per slot: 10 million and 163 million.
 
-## Registrations and publications
+## Publications
 
-`L1Settlement.acceptRange` takes no Manifest. That every Batch is registered
-and its blobs are covered once by recorded publications is checked here, in
-the settlement's storage as of the checkpoint L1 block:
+`L1Settlement.acceptRange` takes no Manifest. That every blob of every Batch
+is published is checked here, in the settlement's storage as of the
+checkpoint L1 block:
 
 1. The checkpoint's execution header is the first of the history witness,
-   authenticated in step 6. Its `stateRoot` is the L1 state root.
+   authenticated in step 7. Its `stateRoot` is the L1 state root.
 2. The settlement's account is proven under that root (`keccak256(address)`),
    which gives its storage root. The address is committed as `settlement`;
    the contract supplies its own.
-3. Per Batch, the Manifest must hash to the BatchID of the DA proof, and
-   `batchBlobCount[BatchID]` must hold its number of blob hashes:
-   slot `keccak256(BatchID ‖ 10)`.
-4. The blob hashes are split by the publication lengths, which must be
-   nonzero, adjacent and end at the last blob. For each slice,
-   `publications[PublicationID]` must be set: slot
-   `keccak256(PublicationID ‖ 11)`, with `PublicationID =
-   keccak256(abi.encode(keccak256("METIS_PUBLICATION_V1"), instance, BatchID, offset, hashes))`.
+3. Per Batch, `publishedBitmap[BatchID]`, slot `keccak256(BatchID ‖ 10)`,
+   must hold `(1 << blobCount) - 1`, with the BatchID and `blobCount` of the
+   DA proof: one storage proof per Batch.
 
-`publishDA` never clears either mapping, so what holds in the checkpoint
-block's state holds when the proof is submitted. The slots 10 and 11 are
-those of `L1Settlement` (`BATCH_BLOB_COUNT_SLOT`, `PUBLICATIONS_SLOT`). If an
-upgrade moves the mappings, this program needs the new slots, which changes
-its key.
+`publishDA` sets the bit of every blob position it checked against the
+Manifest's `blobHashesRoot` and never clears one, so what holds in the
+checkpoint block's state holds when the proof is submitted. Slot 10 is that
+of `L1Settlement` (`PUBLISHED_BITMAP_SLOT`). If an upgrade moves the mapping,
+this program needs the new slot, which changes its key.
 
 The checkpoint must not be older than the last publication: before Gloas its
 block's own state is proven, from Gloas on the state of the block below it.
 
-Cost in the Ziren executor: about 12,000 cycles per trie node, 70,000 to
-75,000 for a storage proof of 6 nodes. A Batch of 133 blobs published 6 at a
-time adds about 1.8 million cycles, and a settlement of 16 such Batches costs
-under 40 million in all. Tested on synthetic tries and on `eth_getProof`
-responses of anvil, geth and reth.
+Tested on synthetic tries and on `eth_getProof` responses of anvil.
 
 ## Output
 
-`abi.encode` of Metis `SettlementProofValues` (`SettlementRange.sol`; `SettlementPublicValues` here):
+`abi.encode` of Metis `SettlementProofValues` (`ZirenRangeVerifier.sol`; `SettlementPublicValues` here), 992 bytes:
 
 | Field | Value |
 | --- | --- |
-| `network`, `instance`, `profile` | Shared by all sub-proofs |
-| `settlement` | Address whose storage registers and publishes the Batches, after `instance` |
+| `network`, `instance` | Shared by the DA and range proofs |
+| `settlement` | Address whose storage publishes the Batches |
+| `profile` | Settlement profile, shared by the range proofs, which commit it as given; the contract supplies its own |
 | `batch`, `replay` | Fold over the Batches of their BatchIDs and replay commitments: `d_1 = x_1`, `d_j = keccak256(abi.encode(keccak256(tag), d_{j-1}, x_j))`; for one Batch, its own values |
 | `historyCheckpointID` | ID of the checkpoint the facts were authenticated under |
 | `rollupConfigHash` | Shared by the range proofs |
-| `rangeVkeyCommitment`, `daVkeyCommitment` | The two key digests, eight words big-endian |
+| `rangeVkeyCommitment`, `daVkeyCommitment`, `signatureVkeyCommitment` | The three key digests, eight words big-endian, in this order |
 | `parent`, `post` | First range proof's parent, last one's post-state |
 
-The fold tags are `METIS_BATCHES_V1` and `METIS_REPLAYS_V1`, as in Metis
-[`feat/multi-batch-settlement`](https://github.com/felicityin/metis/tree/feat/multi-batch-settlement).
-The contract takes `batch` and `replay` from the prover's claim and builds
-the same bytes.
+The fold tags are `METIS_BATCHES_V1` and `METIS_REPLAYS_V1`. The contract
+takes `batch` and `replay` from the prover's claim and builds the same bytes.
 
 The range proofs come from the [range guest](../range/), whose public values
 are `RangePublicValues`: network, instance, profile, BatchID, rollup config
-hash, start and end heights, accumulator before and after, History Facts
-digest, first Gloas slot, parent and post anchors. This is Metis
-`StateProofOutput` with its bindings.
+hash, start and end heights, accumulator before and after, obligations
+commitment before and after, History Facts digest, first Gloas slot, parent
+and post anchors. The signature proofs come from the
+[signature guest](../signature/).
 
 ## Input
 
-`write(&AggregationInput)`: both program key digests, the DA public values in
-Batch order, the range public values in height order, one facts list per range
-proof, the history witness (`HistoryWitness`), the settlement's address and
-the publication witness (`PublicationWitness`): the account and its proof,
-and per Batch the Manifest and the storage proofs of its blob count and
-publications. Then one `write_proof` per sub-proof, in the order
-the guest verifies them: every DA proof, then every range proof.
+`write(&AggregationInput)`: the three program key digests, the DA public
+values in Batch order, the signature journals in Batch order, the range
+public values in height order, one facts list per range proof, the history
+witness (`HistoryWitness`), the settlement's address and the publication
+witness (`PublicationWitness`): the account and its proof, and per Batch the
+storage proof of its bitmap. Then one `write_proof` per sub-proof, in the
+order the guest verifies them: every DA proof, then every signature proof,
+then every range proof.
 
 ## Build and run
 
@@ -204,6 +216,9 @@ against `metis_aggregation::aggregate`. Sub-proofs are not verified: deferred
 proof verification is off. Native tests: `cargo test -p metis-aggregation`.
 
 ## Cost
+
+Measured before signature proofs were added; a Batch now has one sub-proof
+more. Not measured again since.
 
 In the Ziren executor, without recursive verification:
 

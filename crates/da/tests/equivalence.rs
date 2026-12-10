@@ -1,4 +1,4 @@
-//! The reimplemented blob binding, replay commitment and `verify` equal Metis
+//! The reimplemented blob binding, record chain and `verify` equal Metis
 //! `metis-da-blob`.
 use alloy_primitives::B256;
 use alloy_sol_types::SolValue;
@@ -10,7 +10,12 @@ use metis_da::{
     verify,
 };
 use metis_da_blob::{BLOB_BYTES, Position, decode_segment, manifest::ReplayAccumulator};
-use metis_protocol::{BlockIDDomain, Hash};
+use metis_protocol::{
+    BlockIDDomain, Hash,
+    normal::{ReplayInputs, ReplayRecord},
+    signature_batch::{append_auth_height, initial_auth_list_commitment},
+};
+use ssz::{Decode, Encode};
 
 fn hash(v: &serde_json::Value, name: &str) -> [u8; 32] {
     v[name].as_str().unwrap().parse::<B256>().unwrap().0
@@ -196,16 +201,24 @@ fn field_arithmetic_matches_ark() {
 fn verify_equals_metis_bind_replay() {
     let v: serde_json::Value = serde_json::from_str(include_str!("data/manifest.json")).unwrap();
     let manifest: Manifest = serde_json::from_value(v["Manifest"].clone()).unwrap();
+    let hashes: Vec<B256> = serde_json::from_value(v["BlobVersionedHashes"].clone()).unwrap();
     let blob: &[u8; BLOB_BYTES] = include_bytes!("data/blob.bin");
+    let mut visited = Vec::new();
     let points = manifest
         .bind_replay(
             hash(&v, "Batch").into(),
             hash(&v, "Settlement").into(),
             BlockIDDomain(Hash(hash(&v, "BlockDomain"))),
-            std::slice::from_ref(blob),
+            (&hashes, std::slice::from_ref(blob)),
             usize::MAX,
+            |record| {
+                visited.push(record.as_ssz_bytes());
+                Ok(())
+            },
         )
         .unwrap();
+    // The records Metis visits are the ones `verify` reads.
+    assert_eq!(visited, vector_records(&manifest, &v));
     let settings = c_kzg::ethereum_kzg_settings(0);
     let carrier = c_kzg::Blob::from_bytes(blob).unwrap();
     let mut kzg = settings
@@ -220,6 +233,7 @@ fn verify_equals_metis_bind_replay() {
     kzg.extend_from_slice(proof.as_slice());
     let ours = verify(&DaInput {
         manifest: manifest.abi_encode(),
+        blob_hashes: hashes[0].to_vec(),
         settlement_instance: hash(&v, "Settlement"),
         block_id_domain: hash(&v, "BlockDomain"),
         blobs: blob.to_vec(),
@@ -227,6 +241,14 @@ fn verify_equals_metis_bind_replay() {
     })
     .unwrap();
     assert_eq!(ours.batch, manifest.id());
+    assert_eq!(ours.authListCommitment, manifest.authListCommitment);
+    assert_eq!(
+        ours.sourceProtocolProfile.0,
+        ReplayInputs::from_ssz_bytes(&visited[0])
+            .unwrap()
+            .open
+            .protocol_profile
+    );
 }
 
 /// The records of the segment vector, as `verify` reads them from its blob.
@@ -239,16 +261,16 @@ fn vector_records(manifest: &Manifest, v: &serde_json::Value) -> Vec<Vec<u8>> {
         index: 0,
     };
     let used = usize::try_from(manifest.encodedLength).unwrap();
-    let stream = bind(
-        &position,
-        blob,
-        manifest.blobVersionedHashes[0].0,
-        used,
-        &Domain::new(),
-    )
-    .unwrap()
-    .payload;
-    let raw = decode_segment(&stream, 4 << 20).unwrap();
+    let hashes: Vec<B256> = serde_json::from_value(v["BlobVersionedHashes"].clone()).unwrap();
+    let stream = bind(&position, blob, hashes[0].0, used, &Domain::new())
+        .unwrap()
+        .payload;
+    // `LE32(length) ‖ segments`, here one segment.
+    assert_eq!(
+        u32::from_le_bytes(stream[..4].try_into().unwrap()) as usize,
+        stream.len() - 4
+    );
+    let raw = decode_segment(&stream[4..], 4 << 20).unwrap();
     let mut records = Vec::new();
     let mut rest = raw.as_slice();
     while !rest.is_empty() {
@@ -259,41 +281,80 @@ fn vector_records(manifest: &Manifest, v: &serde_json::Value) -> Vec<Vec<u8>> {
     records
 }
 
+/// The signed records of Metis `spec/testvectors/requests/
+/// TestMaximumRecoveryRecords.json.gz`: six heights with recovery notices
+/// and key reveals, and per height the obligation roots Metis's Go node
+/// derived.
+fn recovery_history() -> Vec<(ReplayRecord, Vec<[u8; 32]>)> {
+    use std::io::Read;
+    let mut json = String::new();
+    flate2::read::GzDecoder::new(&include_bytes!("data/recovery-records.json.gz")[..])
+        .read_to_string(&mut json)
+        .unwrap();
+    let history: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let bytes = |v: &serde_json::Value| alloy_primitives::hex::decode(v.as_str().unwrap()).unwrap();
+    history["Steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|step| {
+            let record = ReplayRecord::decode_canonical(&bytes(&step["Record"])).unwrap();
+            let roots = step["AuthStatementRoots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|root| bytes(root).try_into().unwrap())
+                .collect();
+            (record, roots)
+        })
+        .collect()
+}
+
+/// Both accumulators over `records`: whether they accept, and then the same
+/// digest after every record and at the end.
+fn run(manifest: &Manifest, domain: BlockIDDomain, records: &[Vec<u8>]) -> bool {
+    let ours = Replay::new(manifest, domain).and_then(|mut replay| {
+        let mut digests = Vec::new();
+        for record in records {
+            replay.push(record)?;
+            digests.push(replay.digest());
+        }
+        Ok((digests, replay.finish()?))
+    });
+    // As Metis reads a record of the stream (`visit_proven_stream`).
+    let metis = ReplayAccumulator::new(manifest, domain).and_then(|mut replay| {
+        let mut digests = Vec::new();
+        for record in records {
+            let inputs = ReplayInputs::from_ssz_bytes(record)
+                .map_err(|e| anyhow::anyhow!("invalid replay inputs: {e:?}"))?;
+            anyhow::ensure!(
+                inputs.as_ssz_bytes() == *record,
+                "noncanonical replay inputs"
+            );
+            digests.push(replay.push_replay(&inputs)?);
+        }
+        Ok((digests, replay.finish()?))
+    });
+    match (ours, metis) {
+        (Ok(ours), Ok(metis)) => {
+            assert_eq!(ours, metis);
+            true
+        }
+        (Err(_), Err(_)) => false,
+        (ours, metis) => panic!("ours {:?}, Metis {:?}", ours.is_ok(), metis.is_ok()),
+    }
+}
+
 /// `Replay` reaches the digests of Metis's accumulator and accepts and rejects
 /// the same records and Manifests.
 #[test]
 fn replay_equals_metis_accumulator() {
     let v: serde_json::Value = serde_json::from_str(include_str!("data/manifest.json")).unwrap();
     let manifest: Manifest = serde_json::from_value(v["Manifest"].clone()).unwrap();
-    let domain = || BlockIDDomain(Hash(hash(&v, "BlockDomain")));
+    let domain = BlockIDDomain(Hash(hash(&v, "BlockDomain")));
     let records = vector_records(&manifest, &v);
     assert!(!records.is_empty());
-
-    let run = |manifest: &Manifest, records: &[Vec<u8>]| {
-        let ours = Replay::new(manifest, domain()).and_then(|mut replay| {
-            let mut digests = Vec::new();
-            for record in records {
-                replay.push(record)?;
-                digests.push(replay.digest());
-            }
-            Ok((digests, replay.finish()?))
-        });
-        let metis = ReplayAccumulator::new(manifest, domain()).and_then(|mut replay| {
-            let mut digests = Vec::new();
-            for record in records {
-                digests.push(replay.push(record)?);
-            }
-            Ok((digests, replay.finish()?))
-        });
-        match (ours, metis) {
-            (Ok(ours), Ok(metis)) => {
-                assert_eq!(ours, metis);
-                true
-            }
-            (Err(_), Err(_)) => false,
-            (ours, metis) => panic!("ours {:?}, Metis {:?}", ours.is_ok(), metis.is_ok()),
-        }
-    };
+    let run = |manifest: &Manifest, records: &[Vec<u8>]| run(manifest, domain, records);
     assert!(run(&manifest, &records));
 
     // A changed record byte, in the header and in the body.
@@ -317,73 +378,174 @@ fn replay_equals_metis_accumulator() {
     };
     for changed in [
         with(&|m| m.replayCommitment = B256::repeat_byte(1)),
+        with(&|m| m.authListCommitment = B256::repeat_byte(1)),
         with(&|m| m.parentBlockId = B256::repeat_byte(1)),
         with(&|m| m.lastBlockId = B256::repeat_byte(1)),
         with(&|m| m.networkInstanceId = B256::repeat_byte(1)),
-        with(&|m| m.sourceProtocolProfileId = B256::repeat_byte(1)),
         with(&|m| m.startHeight += 1),
         with(&|m| m.endHeight += 1),
         with(&|m| m.startHeight = 0),
     ] {
         assert!(!run(&changed, &records));
     }
+    // Under another BlockID domain the chain and the obligations differ.
+    assert!(!self::run(
+        &manifest,
+        BlockIDDomain(Hash([1; 32])),
+        &records
+    ));
+}
+
+/// The same over six heights with recovery notices and key reveals, where
+/// the obligation fold takes several steps of two to sixteen roots. The fold
+/// is the `authListCommitment` of Metis's signature journal vector for these
+/// heights, and its steps are over the roots Metis's Go node derived.
+#[test]
+fn replay_chains_obligations_as_metis() {
+    let history = recovery_history();
+    let journal: serde_json::Value =
+        serde_json::from_str(include_str!("data/signature-public-values.json")).unwrap();
+    let values = &journal["values"];
+    let domain = BlockIDDomain(Hash(hash(
+        &serde_json::from_str(include_str!("data/manifest.json")).unwrap(),
+        "BlockDomain",
+    )));
+    let network = B256::from(hash(values, "NetworkInstanceID"));
+    let parent = B256::from(hash(values, "ParentBlockID"));
+    let (start, end) = (1, history.len() as u64);
+    assert_eq!(values["EndHeight"].as_u64(), Some(end));
+
+    let records: Vec<Vec<u8>> = history
+        .iter()
+        .map(|(record, _)| record.replay_inputs().as_ssz_bytes())
+        .collect();
+    let mut manifest = Manifest {
+        networkInstanceId: network,
+        daCodecVersion: 1,
+        authListCommitment: B256::ZERO,
+        startHeight: start,
+        endHeight: end,
+        parentBlockId: parent,
+        lastBlockId: hash(values, "LastBlockID").into(),
+        replayCommitment: B256::ZERO,
+        encodedLength: 1,
+        blobHashesRoot: B256::ZERO,
+    };
+    // The fold over the Go roots, from the initial commitment.
+    let source = B256::from(history[0].0.open.protocol_profile);
+    assert_eq!(source.0, hash(values, "SourceProfileID"));
+    let mut auth = initial_auth_list_commitment(network, source, start, end, parent);
+    let mut ours = Replay::new(&manifest, domain).unwrap();
+    for (height, (record, (_, roots))) in (start..).zip(records.iter().zip(&history)) {
+        auth = append_auth_height(auth, height, roots).unwrap();
+        ours.push(record).unwrap();
+        assert_eq!(ours.auth(), auth, "height {height}");
+        assert_eq!(ours.source_profile(), Some(source));
+    }
+    assert_eq!(auth.0, hash(values, "AuthListCommitment"));
+    assert!(history.iter().any(|(_, roots)| roots.len() > 3));
+    let digest = ours.digest();
+    // Not the Manifest's commitments yet.
+    assert!(ours.finish().is_err());
+    assert!(!run(&manifest, domain, &records));
+    manifest.replayCommitment = digest;
+    assert!(!run(&manifest, domain, &records));
+    manifest.authListCommitment = auth;
+    assert!(run(&manifest, domain, &records));
+
+    // Every record is bound: a changed, dropped, swapped or foreign one.
+    for at in 0..records.len() {
+        let mut changed = records.clone();
+        let middle = changed[at].len() / 2;
+        changed[at][middle] ^= 1;
+        assert!(!run(&manifest, domain, &changed), "record {at} changed");
+        let mut dropped = records.clone();
+        dropped.remove(at);
+        assert!(!run(&manifest, domain, &dropped), "record {at} dropped");
+    }
+    let mut swapped = records.clone();
+    swapped.swap(2, 3);
+    assert!(!run(&manifest, domain, &swapped));
+    // A record whose body no longer matches its header's commitment.
+    let mut tampered = ReplayRecord::decode_canonical(&history[0].0.as_ssz_bytes()).unwrap();
+    tampered.selection.signed_time += 1;
+    let mut changed = records.clone();
+    changed[0] = tampered.replay_inputs().as_ssz_bytes();
+    assert!(!run(&manifest, domain, &changed));
+    // The fold names the range: the same records under another end height.
+    let mut longer = manifest.clone();
+    longer.endHeight += 1;
+    let mut replay = Replay::new(&longer, domain).unwrap();
+    replay.push(&records[0]).unwrap();
+    assert_ne!(
+        replay.auth(),
+        append_auth_height(
+            initial_auth_list_commitment(network, source, start, end, parent),
+            start,
+            &history[0].1
+        )
+        .unwrap()
+    );
 }
 
 /// `is_canonical` is `as_ssz_bytes() == bytes` on every input that decodes:
-/// the vector's record, the same record with a long input, with other bids
-/// and with no input, and each with a changed byte at every position of its
-/// fixed part and around every variable-length field, a changed length, and
-/// offsets moved. Changed inputs that decode are canonical encodings of
-/// another record, so the negative case is checked against the unchanged
-/// record.
+/// the vector's record, the same record with a long and with no candidate,
+/// records with a recovery notice and with key reveals, and each with a
+/// changed byte at every position of its fixed part and around every
+/// variable-length field, a changed length, and offsets moved. Changed inputs
+/// that decode are canonical encodings of another record, so the negative
+/// case is checked against the unchanged record.
 #[test]
 fn canonical_check_equals_reencoding() {
     use metis_da::replay::is_canonical;
-    use metis_protocol::normal::{OriginalBytes, ReplayRecord, SignedBid};
-    use ssz::{Decode, Encode};
+    use metis_protocol::normal::OriginalBytes;
 
     let v: serde_json::Value = serde_json::from_str(include_str!("data/manifest.json")).unwrap();
     let manifest: Manifest = serde_json::from_value(v["Manifest"].clone()).unwrap();
     let vector = vector_records(&manifest, &v).remove(0);
-    let record = || ReplayRecord::from_ssz_bytes(&vector).unwrap();
+    let record = || ReplayInputs::from_ssz_bytes(&vector).unwrap();
     let mut long = record();
     long.original_input = OriginalBytes::new((0..5000).map(|i| (i * 7) as u8).collect()).unwrap();
-    let mut bids = record();
-    for _ in 0..2 {
-        let r = record();
-        bids.other_bids
-            .push(SignedBid {
-                bid: r.bid,
-                signature: r.bid_signature,
-                descriptor: r.descriptor,
-            })
-            .unwrap();
-    }
     let mut empty = record();
     empty.original_input = OriginalBytes::default();
+    // Heights 2 and 3 of the recovery history: sixteen key reveals, and a
+    // recovery notice in the body. The largest candidates are cut short to
+    // keep the test fast; the encoding around them is the same.
+    let history = recovery_history();
+    let mut encodings = vec![vector.clone(), long.as_ssz_bytes(), empty.as_ssz_bytes()];
+    assert!(history.iter().any(|(_, roots)| roots.len() == 3));
+    for (signed, _) in &history[..4] {
+        let mut inputs = signed.replay_inputs();
+        if inputs.original_input.len() > 100_000 {
+            inputs.original_input =
+                OriginalBytes::new(inputs.original_input[..3000].to_vec()).unwrap();
+        }
+        encodings.push(inputs.as_ssz_bytes());
+    }
 
     let mut decoded = 0;
     let mut check = |bytes: &[u8]| {
-        if let Ok(r) = ReplayRecord::from_ssz_bytes(bytes) {
-            assert_eq!(is_canonical(&r, bytes), r.as_ssz_bytes() == bytes);
+        if let Ok(mut r) = ReplayInputs::from_ssz_bytes(bytes) {
+            let expected = r.as_ssz_bytes() == bytes;
+            assert_eq!(is_canonical(&mut r, bytes), expected);
+            // The record is left as it was decoded.
+            assert_eq!(r.as_ssz_bytes() == bytes, expected);
             decoded += 1;
         }
     };
-    for encoded in [
-        vector.clone(),
-        long.as_ssz_bytes(),
-        bids.as_ssz_bytes(),
-        empty.as_ssz_bytes(),
-    ] {
+    let mut bodies = 0;
+    for encoded in encodings {
         check(&encoded);
-        // The fixed part, then `other_bids`, `original_input` and `body`.
-        // Change every byte of the fixed part and the bytes around each end.
-        let r = ReplayRecord::from_ssz_bytes(&encoded).unwrap();
+        // The fixed part, then `original_input` and `body`. Change every
+        // byte of the fixed part and the bytes around each end.
+        let mut r = ReplayInputs::from_ssz_bytes(&encoded).unwrap();
+        assert!(is_canonical(&mut r, &encoded));
         let body = encoded.len() - r.body.as_ssz_bytes().len();
         let input = body - r.original_input.len();
-        let fixed = input - r.other_bids.as_ssz_bytes().len();
+        let fixed = input;
+        bodies += usize::from(encoded.len() - body > 200);
         let mut positions: Vec<usize> = (0..fixed).collect();
-        for edge in [fixed, input, body, encoded.len()] {
+        for edge in [input, body, encoded.len()] {
             positions.extend(edge.saturating_sub(40)..(edge + 40).min(encoded.len()));
         }
         for at in positions {
@@ -394,21 +556,21 @@ fn canonical_check_equals_reencoding() {
                 // Against the unchanged record, any difference outside
                 // `original_input` (taken from `bytes` by decoding) is found.
                 assert!(
-                    (input..body).contains(&at) || !is_canonical(&r, &changed),
+                    (input..body).contains(&at) || !is_canonical(&mut r, &changed),
                     "byte {at}"
                 );
             }
         }
         // Bytes added and removed at the end and at each field boundary.
-        for at in [fixed, input, body, encoded.len()] {
+        for at in [input, body, encoded.len()] {
             let mut changed = encoded.clone();
             changed.insert(at, 0);
             check(&changed);
-            assert!(!is_canonical(&r, &changed));
+            assert!(!is_canonical(&mut r, &changed));
             let mut changed = encoded.clone();
             changed.remove(at - 1);
             check(&changed);
-            assert!(!is_canonical(&r, &changed));
+            assert!(!is_canonical(&mut r, &changed));
         }
         // Each four bytes of the fixed part that may be an offset, moved.
         for at in 0..fixed - 3 {
@@ -424,5 +586,7 @@ fn canonical_check_equals_reencoding() {
             }
         }
     }
+    // Some of the records have a body with a recovery notice.
+    assert!(bodies > 0);
     assert!(decoded > 1000, "{decoded} changed records decode");
 }

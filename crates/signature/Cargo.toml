@@ -1,0 +1,19 @@
+[package]
+name = "metis-signature"
+description = "Inputs, verification and journal of the Metis signature guest"
+version = { workspace = true }
+edition = "2024"
+license = { workspace = true }
+repository = { workspace = true }
+
+[dependencies]
+metis-protocol = { workspace = true }
+alloy-primitives = { version = "1", default-features = false, features = ["serde"] }
+ethereum_ssz = "0.10"
+serde = { workspace = true }
+anyhow = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+flate2 = "1"
+tree_hash = "0.12"

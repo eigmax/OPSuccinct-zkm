@@ -2,7 +2,7 @@
 //!
 //! Input (`ZKMStdin`): `write(&AggregationInput)`, then one `write_proof` per
 //! sub-proof in the order the guest verifies them: every DA proof, then every
-//! range proof.
+//! signature proof, then every range proof.
 //!
 //! Output: `abi.encode(SettlementPublicValues)`.
 //!

@@ -424,62 +424,44 @@ fn trie(mut leaves: Vec<(B256, Vec<u8>)>, targets: &[B256]) -> (B256, Vec<Vec<Ve
     (root, proofs)
 }
 
-/// A synthetic L1 state holding an `L1Settlement` that registered and
-/// published Batches, among other accounts and storage slots that only give
-/// the tries their depth.
+/// A synthetic L1 state holding an `L1Settlement` that published Batches,
+/// among other accounts and storage slots that only give the tries their
+/// depth.
 pub struct SyntheticSettlement {
     pub address: alloy_primitives::Address,
-    pub instance: B256,
-    /// Per Batch: `abi.encode(BatchManifest)` and the blobs of each of its
-    /// publications.
-    batches: Vec<(Vec<u8>, Vec<u32>)>,
+    /// Per Batch: its ID and the value of `publishedBitmap[BatchID]`.
+    batches: Vec<(B256, U256)>,
     slots: Vec<(B256, Vec<u8>)>,
     other_accounts: usize,
 }
 
 impl SyntheticSettlement {
-    /// `batches` as published by transactions of the given blob counts, in a
-    /// storage of `other_slots` more slots and a state of `other_accounts`
-    /// more accounts.
+    /// `batches` with their published bitmaps, in a storage of `other_slots`
+    /// more slots and a state of `other_accounts` more accounts. A zero
+    /// bitmap has no slot, as in a contract's storage.
     pub fn new(
         address: alloy_primitives::Address,
-        instance: B256,
-        batches: Vec<(Vec<u8>, Vec<u32>)>,
+        batches: Vec<(B256, U256)>,
         other_slots: usize,
         other_accounts: usize,
     ) -> Self {
-        use crate::publication::{
-            BATCH_BLOB_COUNT_SLOT, PUBLICATIONS_SLOT, mapping_slot, publication_id,
-        };
-        use alloy_sol_types::SolType;
+        use crate::publication::{PUBLISHED_BITMAP_SLOT, mapping_slot};
         let mut slots: Vec<(B256, Vec<u8>)> = (0..other_slots)
             .map(|i| {
                 let slot = keccak256(("slot", i as u64).abi_encode());
                 (slot, alloy_rlp::encode(U256::from(i + 1)))
             })
             .collect();
-        for (manifest, lengths) in &batches {
-            let manifest =
-                <metis_da::Manifest as SolType>::abi_decode(manifest).expect("a manifest");
-            let (id, hashes) = (manifest.id(), &manifest.blobVersionedHashes);
-            slots.push((
-                mapping_slot(id, BATCH_BLOB_COUNT_SLOT),
-                alloy_rlp::encode(U256::from(hashes.len())),
-            ));
-            let mut offset = 0usize;
-            for length in lengths {
-                let end = offset + *length as usize;
-                let publication = publication_id(instance, id, offset as u32, &hashes[offset..end]);
+        for (id, bitmap) in &batches {
+            if !bitmap.is_zero() {
                 slots.push((
-                    mapping_slot(publication, PUBLICATIONS_SLOT),
-                    alloy_rlp::encode(U256::from(1)),
+                    mapping_slot(*id, PUBLISHED_BITMAP_SLOT),
+                    alloy_rlp::encode(bitmap),
                 ));
-                offset = end;
             }
         }
         Self {
             address,
-            instance,
             batches,
             slots,
             other_accounts,
@@ -489,35 +471,18 @@ impl SyntheticSettlement {
     /// The state root, and the witness of the Batches at `indices`, in that
     /// order.
     pub fn witness(&self, indices: &[usize]) -> (B256, crate::PublicationWitness) {
-        use crate::publication::{
-            BATCH_BLOB_COUNT_SLOT, BatchPublications, PUBLICATIONS_SLOT, Publication, mapping_slot,
-            publication_id,
-        };
-        use alloy_sol_types::SolType;
+        use crate::publication::{PUBLISHED_BITMAP_SLOT, mapping_slot};
         // The slots to prove, in the order the witness holds their proofs.
-        let mut targets = Vec::new();
-        for index in indices {
-            let (manifest, lengths) = &self.batches[*index];
-            let manifest =
-                <metis_da::Manifest as SolType>::abi_decode(manifest).expect("a manifest");
-            let (id, hashes) = (manifest.id(), &manifest.blobVersionedHashes);
-            targets.push(keccak256(mapping_slot(id, BATCH_BLOB_COUNT_SLOT)));
-            let mut offset = 0usize;
-            for length in lengths {
-                let end = offset + *length as usize;
-                let publication =
-                    publication_id(self.instance, id, offset as u32, &hashes[offset..end]);
-                targets.push(keccak256(mapping_slot(publication, PUBLICATIONS_SLOT)));
-                offset = end;
-            }
-        }
+        let targets: Vec<B256> = indices
+            .iter()
+            .map(|index| keccak256(mapping_slot(self.batches[*index].0, PUBLISHED_BITMAP_SLOT)))
+            .collect();
         let leaves = self
             .slots
             .iter()
             .map(|(slot, value)| (keccak256(slot), value.clone()))
             .collect();
-        let (storage_root, proofs) = trie(leaves, &targets);
-        let mut proofs = proofs.into_iter();
+        let (storage_root, bitmaps) = trie(leaves, &targets);
 
         let account = account_rlp(1, U256::ZERO, storage_root, keccak256(b"code"));
         let key = keccak256(self.address);
@@ -533,29 +498,12 @@ impl SyntheticSettlement {
         accounts.push((key, account.clone()));
         let (state_root, mut account_proof) = trie(accounts, &[key]);
 
-        let batches = indices
-            .iter()
-            .map(|index| {
-                let (manifest, lengths) = &self.batches[*index];
-                BatchPublications {
-                    manifest: manifest.clone(),
-                    registration: proofs.next().expect("one proof per slot"),
-                    publications: lengths
-                        .iter()
-                        .map(|count| Publication {
-                            count: *count,
-                            proof: proofs.next().expect("one proof per slot"),
-                        })
-                        .collect(),
-                }
-            })
-            .collect();
         (
             state_root,
             crate::PublicationWitness {
                 account,
                 account_proof: account_proof.remove(0),
-                batches,
+                bitmaps,
             },
         )
     }

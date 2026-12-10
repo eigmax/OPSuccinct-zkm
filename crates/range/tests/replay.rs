@@ -1,18 +1,19 @@
 //! Range replay of Metis test vectors `spec/testvectors/source-history.tar.gz`
 //! (heights 1..=5 from Genesis, with a source switch at 4) and
 //! `gloas-history.tar.gz` (the same over an L1 that activates Gloas), both of
-//! metis 2b01375.
+//! metis fcc4a12.
 use alloy_primitives::B256;
 use alloy_sol_types::SolValue;
 use anyhow::{Context, Result};
 use metis_aggregation::{
-    AggregationInput, Fact, HistoryWitness, aggregate_proofs, authenticate_history,
-    history::checkpoint_id, replay_init, witness,
+    AggregationInput, Fact, HistoryWitness, SignatureJournal, aggregate_proofs, auth_init,
+    authenticate_history, history::checkpoint_id, replay_init, witness,
 };
 use metis_da::DaPublicValues;
 use metis_da_blob::manifest::{BatchManifest, ReplayAccumulator};
-use metis_protocol::{BlockIDDomain, Hash, normal::ReplayRecord};
+use metis_protocol::{BlockIDDomain, Hash, normal::ReplayInputs};
 use metis_range::{RangeInput, RangeOutput, Start, archive::Archive, replay};
+use metis_signature::{HeightInput, SIGNATURE_PROFILE_ID, SignatureInput};
 use ssz::Decode;
 use std::{path::Path, sync::OnceLock};
 
@@ -34,31 +35,50 @@ fn batch() -> B256 {
     B256::repeat_byte(0xba)
 }
 
-fn a0() -> Result<B256> {
-    let a = archive();
-    Ok(replay_init(
-        a.config()?.instance,
-        1,
-        LAST,
-        a.genesis_head()?.block_id.into(),
+/// The source protocol profile of the archive's records.
+fn source_profile(a: &Archive) -> Result<B256> {
+    Ok(a.signed_record(1)?.open.protocol_profile.into())
+}
+
+/// The replay accumulator and the obligations commitment the Batch of the
+/// archive's heights `1..=LAST` starts from.
+fn initial(a: &Archive) -> Result<(B256, B256)> {
+    let (network, parent) = (a.config()?.instance, a.genesis_head()?.block_id.into());
+    Ok((
+        replay_init(network, 1, LAST, parent),
+        auth_init(network, source_profile(a)?, 1, LAST, parent),
     ))
 }
 
-fn input(start: Start, heights: std::ops::RangeInclusive<u64>, before: B256) -> Result<RangeInput> {
+fn a0() -> Result<(B256, B256)> {
+    initial(archive())
+}
+
+/// Some accumulator and obligations commitment in the middle of a Batch.
+fn middle() -> (B256, B256) {
+    (B256::repeat_byte(1), B256::repeat_byte(2))
+}
+
+fn input(
+    start: Start,
+    heights: std::ops::RangeInclusive<u64>,
+    before: (B256, B256),
+) -> Result<RangeInput> {
     let a = archive();
     Ok(RangeInput {
         config: a.config()?,
         settlement_instance: B256::repeat_byte(0x11),
         settlement_profile: B256::repeat_byte(0x22),
         batch: batch(),
-        accumulator_before: before,
+        accumulator_before: before.0,
+        auth_before: before.1,
         start,
         heights: heights.map(|h| a.height(h)).collect::<Result<_>>()?,
     })
 }
 
 /// The second range, resumed after `SPLIT`, with the pending History supplied again.
-fn resumed(before: B256) -> Result<RangeInput> {
+fn resumed(before: (B256, B256)) -> Result<RangeInput> {
     let a = archive();
     let (parent, pending_history) = a.replay_to(SPLIT)?;
     assert!(
@@ -219,8 +239,32 @@ fn sources_bound_to_execution_headers() -> Result<()> {
     Ok(())
 }
 
-/// One range over the whole Batch ends at the archive head, and its
-/// accumulator is the replay commitment Metis computes over the same records.
+/// The signature program's input for the archive's heights `1..=LAST`, to
+/// prove the journal whose obligations commitment is `auth`.
+fn signature_input(a: &Archive, out: &RangeOutput, auth: B256) -> Result<SignatureInput> {
+    let v = &out.public_values;
+    Ok(SignatureInput {
+        journal: SignatureJournal {
+            network: v.network,
+            source_profile: source_profile(a)?,
+            signature_profile: SIGNATURE_PROFILE_ID,
+            start_height: 1,
+            end_height: LAST,
+            parent_block_id: v.parent.consensusBlockID,
+            last_block_id: v.post.consensusBlockID,
+            auth_list_commitment: auth,
+        }
+        .encode(),
+        heights: (1..=LAST)
+            .map(|h| HeightInput::from_signed_record(a.read(&format!("{h}.ssz"))?))
+            .collect::<Result<_>>()?,
+    })
+}
+
+/// One range over the whole Batch ends at the archive head. Its accumulator
+/// is the replay commitment and its obligations commitment the
+/// `authListCommitment` Metis computes over the same records, and the
+/// signature program proves the signatures of exactly those obligations.
 #[test]
 fn whole_batch() -> Result<()> {
     let a = archive();
@@ -233,7 +277,7 @@ fn whole_batch() -> Result<()> {
         v.post.consensusBlockID,
         serde_json::from_value::<B256>(head["BlockID"].clone())?
     );
-    assert_eq!(v.accumulatorBefore, a0()?);
+    assert_eq!((v.accumulatorBefore, v.authBefore), a0()?);
     assert_eq!(v.network, a.config()?.instance);
     assert_eq!(v.rollupConfigHash, a.config()?.hash());
     // Genesis source and the History of heights 1 and 2.
@@ -246,47 +290,140 @@ fn whole_batch() -> Result<()> {
     // The archive's L1 schedules no Gloas.
     assert_eq!(v.gloasSlot, u64::MAX);
 
-    let first = ReplayRecord::from_ssz_bytes(a.read("1.ssz")?).unwrap();
+    // The DA side: Metis's accumulator over the same unsigned records ends
+    // at both commitments.
     let manifest = BatchManifest {
         networkInstanceId: v.network,
-        settlementProfileId: v.profile,
-        sourceProtocolProfileId: first.header.protocol_profile.into(),
         daCodecVersion: 1,
+        authListCommitment: v.authAfter,
         startHeight: 1,
         endHeight: LAST,
         parentBlockId: v.parent.consensusBlockID,
         lastBlockId: v.post.consensusBlockID,
         replayCommitment: v.accumulatorAfter,
-        encodedLength: 0,
-        blobVersionedHashes: vec![],
+        encodedLength: 1,
+        blobHashesRoot: B256::ZERO,
     };
-    let mut accumulator =
-        ReplayAccumulator::new(&manifest, BlockIDDomain(Hash(domain(b"METIS_BLOCK_ID"))))?;
+    let domain = BlockIDDomain(Hash(domain(b"METIS_BLOCK_ID")));
+    let mut accumulator = ReplayAccumulator::new(&manifest, domain)?;
     for h in 1..=LAST {
-        accumulator.push(a.read(&format!("{h}.ssz"))?)?;
+        let record = ReplayInputs::from_ssz_bytes(&a.height(h)?.record).unwrap();
+        accumulator.push_replay(&record)?;
     }
     accumulator.finish()?;
+    // Another obligations commitment is not the records'.
+    let mut other = manifest.clone();
+    other.authListCommitment = B256::repeat_byte(9);
+    let mut accumulator = ReplayAccumulator::new(&other, domain)?;
+    for h in 1..=LAST {
+        let record = ReplayInputs::from_ssz_bytes(&a.height(h)?.record).unwrap();
+        accumulator.push_replay(&record)?;
+    }
+    assert!(accumulator.finish().is_err());
+
+    // The signature side: the archive's signatures are of the obligations
+    // the replay derived from the parent roles, and of no other list.
+    let signatures = signature_input(a, out, v.authAfter)?;
+    assert_eq!(
+        metis_signature::verify(&signatures)?.as_slice(),
+        signatures.journal
+    );
+    let other = signature_input(a, out, B256::repeat_byte(9))?;
+    assert!(metis_signature::verify(&other).is_err());
+    Ok(())
+}
+
+/// The replay pins the profiles: a record that names another source protocol
+/// profile or execution profile than the configuration gives for its height
+/// is rejected, whatever it is signed with.
+#[test]
+fn rejects_another_profile() -> Result<()> {
+    use ssz::Encode;
+    let a = archive();
+    let run = |change: &dyn Fn(&mut ReplayInputs)| -> Result<RangeOutput> {
+        let mut input = input(a.genesis()?, 1..=1, a0()?)?;
+        let mut record = ReplayInputs::from_ssz_bytes(&input.heights[0].record).unwrap();
+        change(&mut record);
+        input.heights[0].record = record.as_ssz_bytes();
+        replay(&input)
+    };
+    run(&|_| {})?;
+    for (what, change) in [
+        (
+            "source protocol profile",
+            (&|r: &mut ReplayInputs| r.open.protocol_profile[0] ^= 1) as &dyn Fn(&mut ReplayInputs),
+        ),
+        ("execution profile", &|r| r.open.execution_profile[0] ^= 1),
+        ("network", &|r| r.open.instance[0] ^= 1),
+    ] {
+        assert_eq!(
+            run(change).unwrap_err().to_string(),
+            "signed instance or profile mismatch",
+            "{what}"
+        );
+    }
+    // The configured execution profile must be the protocol's.
+    let mut other = input(a.genesis()?, 1..=1, a0()?)?;
+    other.config.execution_profile.0[0] ^= 1;
+    assert_eq!(
+        replay(&other).unwrap_err().to_string(),
+        "unsupported Genesis execution profile"
+    );
+    Ok(())
+}
+
+/// The obligations commitment is a fold from the given start: the same
+/// heights from another start end elsewhere, and every height moves it.
+#[test]
+fn obligations_fold_from_the_given_start() -> Result<()> {
+    use metis_protocol::signature_batch::append_auth_height;
+    let a = archive();
+    let whole = &whole().public_values;
+    let domain = BlockIDDomain(Hash(domain(b"METIS_BLOCK_ID")));
+    // Height by height, over the roots Metis derives from the records.
+    let mut auth = a0()?.1;
+    let mut steps = vec![auth];
+    for h in 1..=LAST {
+        let record = ReplayInputs::from_ssz_bytes(&a.height(h)?.record).unwrap();
+        auth = append_auth_height(auth, h, &record.auth_roots(domain)?)?;
+        steps.push(auth);
+    }
+    assert_eq!(auth, whole.authAfter);
+    steps.sort();
+    steps.dedup();
+    assert_eq!(steps.len() as u64, LAST + 1);
+
+    let other = replay(&input(a.genesis()?, 1..=LAST, (a0()?.0, middle().1))?)?;
+    assert_eq!(other.public_values.authBefore, middle().1);
+    assert_ne!(other.public_values.authAfter, whole.authAfter);
+    // The start is committed as given and changes nothing else.
+    assert_eq!(other.public_values.post, whole.post);
+    assert_eq!(other.public_values.accumulatorAfter, whole.accumulatorAfter);
     Ok(())
 }
 
 /// Splitting the Batch at `SPLIT` gives two range proofs that chain into the
-/// whole one, and the aggregation accepts them with the Batch's DA values.
+/// whole one, and the aggregation accepts them with the Batch's DA values
+/// and signature journal.
 #[test]
 fn split_batch_aggregates() -> Result<()> {
+    let a = archive();
     let whole = &whole().public_values;
-    let first = replay(&input(archive().genesis()?, 1..=SPLIT, a0()?)?)?;
-    let second = replay(&resumed(first.public_values.accumulatorAfter)?)?;
-    let (r1, r2) = (&first.public_values, &second.public_values);
+    let first = replay(&input(a.genesis()?, 1..=SPLIT, a0()?)?)?;
+    let (r1, _) = (&first.public_values, ());
+    let second = replay(&resumed((r1.accumulatorAfter, r1.authAfter))?)?;
+    let r2 = &second.public_values;
     assert_eq!(r1.post, r2.parent);
     assert_eq!(r1.parent, whole.parent);
     assert_eq!(r2.post, whole.post);
     assert_eq!(r2.accumulatorAfter, whole.accumulatorAfter);
+    assert_eq!(r2.authAfter, whole.authAfter);
+    assert_ne!(r1.authAfter, whole.authAfter);
 
     let da = DaPublicValues {
         network: whole.network,
         instance: whole.instance,
-        profile: whole.profile,
-        sourceProtocolProfile: B256::repeat_byte(0x33),
+        sourceProtocolProfile: source_profile(a)?,
         daCodecVersion: 1,
         blockIdDomain: domain(b"METIS_BLOCK_ID").into(),
         batch: batch(),
@@ -295,20 +432,25 @@ fn split_batch_aggregates() -> Result<()> {
         parentBlockId: whole.parent.consensusBlockID,
         lastBlockId: whole.post.consensusBlockID,
         replay: whole.accumulatorAfter,
+        authListCommitment: whole.authAfter,
+        blobCount: 1,
     };
+    // The journal the signature program proves for the archive's records.
+    let signatures = signature_input(a, self::whole(), whole.authAfter)?;
+    let journal = metis_signature::verify(&signatures)?.to_vec();
     // The vector's L1 state is not at hand, so without the publications.
-    let settlement = aggregate_proofs(
-        &AggregationInput {
-            da_vkey: [1; 8],
-            range_vkey: [2; 8],
-            da: vec![da.abi_encode()],
-            ranges: vec![r1.abi_encode(), r2.abi_encode()],
-            facts: vec![first.facts.clone(), second.facts.clone()],
-            history: history(&self::whole().facts)?,
-            ..Default::default()
-        },
-        |_, _| {},
-    )?;
+    let input = AggregationInput {
+        da_vkey: [1; 8],
+        signature_vkey: [3; 8],
+        range_vkey: [2; 8],
+        da: vec![da.abi_encode()],
+        signatures: vec![journal],
+        ranges: vec![r1.abi_encode(), r2.abi_encode()],
+        facts: vec![first.facts.clone(), second.facts.clone()],
+        history: history(&self::whole().facts)?,
+        ..Default::default()
+    };
+    let settlement = aggregate_proofs(&input, |_, _| {})?;
     let checkpoint = history(&self::whole().facts)?.checkpoint;
     assert_eq!(
         settlement.historyCheckpointID,
@@ -325,6 +467,23 @@ fn split_batch_aggregates() -> Result<()> {
     assert_eq!(settlement.parent, whole.parent);
     assert_eq!(settlement.post, whole.post);
     assert_eq!(settlement.replay, whole.accumulatorAfter);
+    assert_eq!(settlement.profile, B256::repeat_byte(0x22));
+
+    // A second range that does not continue the first's obligations, and a
+    // DA proof under another source profile, whose initial commitment the
+    // range proofs do not start from.
+    let loose = replay(&resumed((r1.accumulatorAfter, middle().1))?)?;
+    let mut broken = input.clone();
+    broken.ranges[1] = loose.public_values.abi_encode();
+    assert!(aggregate_proofs(&broken, |_, _| {}).is_err());
+    let mut broken = input.clone();
+    let mut other = da.clone();
+    other.sourceProtocolProfile = B256::repeat_byte(0x33);
+    broken.da[0] = other.abi_encode();
+    let mut journal = SignatureJournal::decode(&input.signatures[0])?;
+    journal.source_profile = other.sourceProtocolProfile;
+    broken.signatures[0] = journal.encode();
+    assert!(aggregate_proofs(&broken, |_, _| {}).is_err());
     Ok(())
 }
 
@@ -409,18 +568,14 @@ fn gloas_facts_authenticate() -> Result<()> {
     let a = Archive::open(
         &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/gloas-history.tar.gz"),
     )?;
-    let before = replay_init(
-        a.config()?.instance,
-        1,
-        LAST,
-        a.genesis_head()?.block_id.into(),
-    );
+    let before = initial(&a)?;
     let out = replay(&RangeInput {
         config: a.config()?,
         settlement_instance: B256::repeat_byte(0x11),
         settlement_profile: B256::repeat_byte(0x22),
         batch: batch(),
-        accumulator_before: before,
+        accumulator_before: before.0,
+        auth_before: before.1,
         start: a.genesis()?,
         heights: (1..=LAST).map(|h| a.height(h)).collect::<Result<_>>()?,
     })?;
@@ -538,7 +693,7 @@ fn gloas_facts_authenticate() -> Result<()> {
 /// claim the L1 source the parent CL state publishes.
 #[test]
 fn resume_checks() -> Result<()> {
-    let before = B256::repeat_byte(1);
+    let before = middle();
     let mut input = resumed(before)?;
     input.heights[0].history = None;
     assert_eq!(
@@ -559,6 +714,25 @@ fn resume_checks() -> Result<()> {
     };
     resume.header[0] ^= 1;
     assert!(replay(&input).is_err());
+
+    // The execution header is the one the parent header names: it gives the
+    // execution height and state root of the parent.
+    let mut input = resumed(before)?;
+    let Start::Parent(resume) = &mut input.start else {
+        unreachable!()
+    };
+    let at = resume.execution_header.len() - 1;
+    resume.execution_header[at] ^= 1;
+    assert_eq!(
+        replay(&input).unwrap_err().to_string(),
+        "parent execution header mismatch"
+    );
+    let mut input = resumed(before)?;
+    let Start::Parent(resume) = &mut input.start else {
+        unreachable!()
+    };
+    resume.execution_header.clear();
+    assert!(replay(&input).is_err());
     Ok(())
 }
 
@@ -567,7 +741,7 @@ fn resume_checks() -> Result<()> {
 #[test]
 fn resumed_range_keeps_parent_fact() -> Result<()> {
     let (parent, _) = archive().replay_to(SPLIT)?;
-    let out = replay(&resumed(B256::repeat_byte(1))?)?;
+    let out = replay(&resumed(middle())?)?;
     let mut facts = vec![
         metis_range::fact(parent.published()),
         metis_range::fact(parent.pending().unwrap()),
@@ -601,8 +775,9 @@ fn domain(tag: &[u8]) -> [u8; 32] {
 }
 
 /// The openings a Metis node exports at each height of the archive
-/// (`metis_getReplayParent`): the published L1 source leaf under the
-/// consensus root, and L1Origin's latest record under the execution root.
+/// (`metis_getReplayParent`): the result header, the execution header it
+/// names, the published L1 source leaf under the consensus root, and
+/// L1Origin's latest record under the execution root.
 fn exported_resume(
     parent: u64,
     replay: &metis_execution_stf::replay::RangeReplay,
@@ -619,6 +794,10 @@ fn exported_resume(
     let Start::Parent(mut resume) = archive().start_after(parent, replay)? else {
         unreachable!()
     };
+    // The node serves the same result header and execution header as the
+    // archive's records and witnesses give.
+    assert_eq!(resume.header, bytes(&at["header"])?);
+    assert_eq!(resume.execution_header, bytes(&at["executionHeader"])?);
     resume.source_frontier = bytes(&at["sourceFrontier"])?;
     resume.origin_nodes = at["originNodes"]
         .as_array()
@@ -645,7 +824,7 @@ fn resumed_range_without_history_keeps_parent_fact() -> Result<()> {
         cursor.pending().is_none(),
         "a source is pending at the parent"
     );
-    let before = B256::repeat_byte(1);
+    let before = middle();
     let input = input(exported_resume(parent, &cursor)?, LAST..=LAST, before)?;
     assert!(input.heights.iter().all(|h| h.history.is_none()));
 
@@ -685,7 +864,7 @@ fn resumes_after_every_height() -> Result<()> {
         let mut input = input(
             exported_resume(parent, &cursor)?,
             parent + 1..=LAST,
-            B256::repeat_byte(1),
+            middle(),
         )?;
         if cursor.pending().is_some() && input.heights[0].history.is_none() {
             input.heights[0].history = pending;

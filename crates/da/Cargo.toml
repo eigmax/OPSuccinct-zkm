@@ -34,3 +34,4 @@ metis-da = { path = ".", features = ["prove"] }
 c-kzg = "2"
 serde_json = { workspace = true }
 
+flate2 = "1"

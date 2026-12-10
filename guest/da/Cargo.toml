@@ -31,3 +31,9 @@ bn = { git = "https://github.com/ziren-patches/bn", branch = "patch-0.6.0-ziren-
 k256 = { git = "https://github.com/ziren-patches/elliptic-curves", branch = "patch-k256-0.13.4-ziren-v2.0.0" }
 p256 = { git = "https://github.com/ziren-patches/elliptic-curves", branch = "patch-p256-0.13.2-ziren-v2.0.0" }
 alloy-primitives-v1-4-1 = { git = "https://github.com/ziren-patches/core.git", package = "alloy-primitives", branch = "patch-alloy-primitives-1.4.1-ziren-v2.0.0" }
+
+# LOCAL ONLY: the protocol crates of the multi-Batch settlement branch.
+[patch."https://github.com/metisl2/metis"]
+metis-da-blob = { path = "../../../metis-v2/crates/da-blob" }
+metis-protocol = { path = "../../../metis-v2/crates/protocol" }
+metis-execution-stf = { path = "../../../metis-v2/crates/execution-stf" }

@@ -4,13 +4,15 @@ use alloy_primitives::{Address, B256, U256, address, b256, keccak256};
 use alloy_sol_types::SolValue;
 use metis_aggregation::{
     AggregationInput, BATCHES_TAG, Fact, HistoryWitness, OutboxCheckpoint, REPLAYS_TAG,
-    RangePublicValues, SettlementPublicValues, StateAnchor, aggregate, authenticate_history,
-    chain_digest, check_anchors,
+    RangePublicValues, SettlementPublicValues, SignatureJournal, StateAnchor, aggregate, auth_init,
+    authenticate_history, chain_digest, check_anchors,
     history::checkpoint_id,
-    history_facts_digest, replay_init, vkey_commitment,
+    history_facts_digest,
+    publication::full_bitmap,
+    replay_init, vkey_commitment,
     witness::{SyntheticL1, SyntheticSettlement},
 };
-use metis_da::{DaPublicValues, Manifest};
+use metis_da::{BLOB_CAPACITY, DaPublicValues, Manifest};
 use std::sync::OnceLock;
 
 /// Slot of the checkpoint the scenario's facts are authenticated under.
@@ -22,45 +24,52 @@ fn l1() -> &'static SyntheticL1 {
 }
 
 const SETTLEMENT: Address = address!("00000000000000000000000000000000005e771e");
-/// The Batches the settlement registered, each with the blobs of its
-/// publications.
-const PUBLISHED: [(u64, u64, &[u32]); 3] = [(10, 19, &[2, 1]), (20, 25, &[1]), (26, 30, &[3, 2])];
+/// The Batches the settlement published, each with its blob count, and one
+/// it published in part: positions 0, 1 and 3 of 4.
+const PUBLISHED: [(u64, u64, u32); 3] = [(10, 19, 3), (20, 25, 1), (26, 30, 5)];
+const PARTIAL: (u64, u64, u32) = (31, 35, 4);
+
+fn blobs(start: u64, end: u64) -> u32 {
+    PUBLISHED
+        .iter()
+        .chain([&PARTIAL])
+        .find(|(s, e, _)| (*s, *e) == (start, end))
+        .map_or(1, |(_, _, blobs)| *blobs)
+}
 
 fn manifest(start: u64, end: u64) -> Manifest {
-    let blobs = PUBLISHED
-        .iter()
-        .find(|(s, e, _)| (*s, *e) == (start, end))
-        .map_or(1, |(_, _, lengths)| lengths.iter().sum::<u32>() as u64);
     Manifest {
         networkInstanceId: h("network", 0),
-        settlementProfileId: h("profile", 0),
-        sourceProtocolProfileId: h("source", 0),
         daCodecVersion: 1,
+        authListCommitment: h("auth", start),
         startHeight: start,
         endHeight: end,
         parentBlockId: h("block", start - 1),
         lastBlockId: h("block", end),
         replayCommitment: h("replay", start),
-        encodedLength: blobs,
-        blobVersionedHashes: (0..blobs).map(|i| h("blob", start * 1000 + i)).collect(),
+        // The last blob is partly used.
+        encodedLength: u64::from(blobs(start, end)) * BLOB_CAPACITY as u64 - 5,
+        blobHashesRoot: h("blobs", start),
     }
 }
 
-/// The L1 state: the settlement among 500 other accounts, its registrations
-/// and publications among 500 other slots.
+/// The L1 state: the settlement among 500 other accounts, its bitmaps among
+/// 500 other slots.
 fn state() -> &'static SyntheticSettlement {
     static STATE: OnceLock<SyntheticSettlement> = OnceLock::new();
     STATE.get_or_init(|| {
-        let batches = PUBLISHED
+        let mut batches: Vec<(B256, U256)> = PUBLISHED
             .iter()
-            .map(|(start, end, lengths)| (manifest(*start, *end).abi_encode(), lengths.to_vec()))
+            .map(|(start, end, blobs)| (manifest(*start, *end).id(), full_bitmap(*blobs).unwrap()))
             .collect();
-        SyntheticSettlement::new(SETTLEMENT, h("instance", 0), batches, 500, 500)
+        batches.push((manifest(PARTIAL.0, PARTIAL.1).id(), U256::from(0b1011)));
+        SyntheticSettlement::new(SETTLEMENT, batches, 500, 500)
     })
 }
 
 const DA_VKEY: [u32; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 const RANGE_VKEY: [u32; 8] = [9, 10, 11, 12, 13, 14, 15, 16];
+const SIGNATURE_VKEY: [u32; 8] = [17, 18, 19, 20, 21, 22, 23, 24];
 
 fn h(label: &str, i: u64) -> B256 {
     keccak256((label, i).abi_encode())
@@ -84,41 +93,60 @@ fn anchor(height: u64) -> StateAnchor {
 }
 
 fn da(start: u64, end: u64) -> DaPublicValues {
+    let m = manifest(start, end);
     DaPublicValues {
         network: h("network", 0),
         instance: h("instance", 0),
-        profile: h("profile", 0),
         sourceProtocolProfile: h("source", 0),
         daCodecVersion: 1,
         blockIdDomain: h("domain", 0),
-        batch: manifest(start, end).id(),
+        batch: m.id(),
         startHeight: start,
         endHeight: end,
-        parentBlockId: h("block", start - 1),
-        lastBlockId: h("block", end),
-        replay: h("replay", start),
+        parentBlockId: m.parentBlockId,
+        lastBlockId: m.lastBlockId,
+        replay: m.replayCommitment,
+        authListCommitment: m.authListCommitment,
+        blobCount: blobs(start, end),
+    }
+}
+
+/// The journal of the signature proof of `batch`.
+fn signature(batch: &DaPublicValues) -> SignatureJournal {
+    SignatureJournal {
+        network: batch.network,
+        source_profile: batch.sourceProtocolProfile,
+        signature_profile: h("signature profile", 0),
+        start_height: batch.startHeight,
+        end_height: batch.endHeight,
+        parent_block_id: batch.parentBlockId,
+        last_block_id: batch.lastBlockId,
+        auth_list_commitment: batch.authListCommitment,
     }
 }
 
 /// A range proof of `start..=end` inside `batch`, its accumulator running
-/// from `before` to `after`.
+/// from `before.0` to `after.0` and its obligations commitment from
+/// `before.1` to `after.1`.
 fn range(
     batch: &DaPublicValues,
     start: u64,
     end: u64,
-    before: B256,
-    after: B256,
+    before: (B256, B256),
+    after: (B256, B256),
 ) -> RangePublicValues {
     RangePublicValues {
         network: batch.network,
         instance: batch.instance,
-        profile: batch.profile,
+        profile: h("profile", 0),
         batch: batch.batch,
         rollupConfigHash: h("rollup", 0),
         startHeight: start,
         endHeight: end,
-        accumulatorBefore: before,
-        accumulatorAfter: after,
+        accumulatorBefore: before.0,
+        accumulatorAfter: after.0,
+        authBefore: before.1,
+        authAfter: after.1,
         historyFactsDigest: history_facts_digest(&facts(start)),
         gloasSlot: u64::MAX,
         parent: anchor(start - 1),
@@ -145,26 +173,43 @@ fn slots(facts: &[Vec<Vec<u8>>]) -> Vec<u64> {
     slots
 }
 
-fn a0(d: &DaPublicValues) -> B256 {
-    replay_init(d.network, d.startHeight, d.endHeight, d.parentBlockId)
+/// The replay accumulator and the obligations commitment a Batch starts from.
+fn a0(d: &DaPublicValues) -> (B256, B256) {
+    (
+        replay_init(d.network, d.startHeight, d.endHeight, d.parentBlockId),
+        auth_init(
+            d.network,
+            d.sourceProtocolProfile,
+            d.startHeight,
+            d.endHeight,
+            d.parentBlockId,
+        ),
+    )
+}
+
+/// The replay accumulator and the obligations commitment a Batch ends at.
+fn an(d: &DaPublicValues) -> (B256, B256) {
+    (d.replay, d.authListCommitment)
 }
 
 /// Batches H10..=19 (ranges 10..=14, 15..=19) and H20..=25 (one range).
 struct Scenario {
     das: Vec<DaPublicValues>,
+    signatures: Vec<SignatureJournal>,
     ranges: Vec<RangePublicValues>,
     facts: Vec<Vec<Vec<u8>>>,
 }
 
 fn scenario() -> Scenario {
     let (b1, b2) = (da(10, 19), da(20, 25));
-    let mid = h("accumulator", 14);
+    let mid = (h("accumulator", 14), h("obligations", 14));
     let ranges = vec![
         range(&b1, 10, 14, a0(&b1), mid),
-        range(&b1, 15, 19, mid, b1.replay),
-        range(&b2, 20, 25, a0(&b2), b2.replay),
+        range(&b1, 15, 19, mid, an(&b1)),
+        range(&b2, 20, 25, a0(&b2), an(&b2)),
     ];
     Scenario {
+        signatures: vec![signature(&b1), signature(&b2)],
         das: vec![b1, b2],
         ranges,
         facts: vec![facts(10), facts(15), facts(20)],
@@ -175,8 +220,14 @@ impl Scenario {
     fn input(&self) -> AggregationInput {
         AggregationInput {
             da_vkey: DA_VKEY,
+            signature_vkey: SIGNATURE_VKEY,
             range_vkey: RANGE_VKEY,
             da: self.das.iter().map(DaPublicValues::encode).collect(),
+            signatures: self
+                .signatures
+                .iter()
+                .map(SignatureJournal::encode)
+                .collect(),
             ranges: self.ranges.iter().map(RangePublicValues::encode).collect(),
             facts: self.facts.clone(),
             history: l1().witness(CHECKPOINT, &slots(&self.facts)),
@@ -185,13 +236,14 @@ impl Scenario {
         }
     }
 
-    /// Indices in [`PUBLISHED`] of the scenario's Batches that are in it.
+    /// Indices in the state's Batches of the scenario's Batches that are in it.
     fn published(&self) -> Vec<usize> {
         self.das
             .iter()
             .filter_map(|d| {
                 PUBLISHED
                     .iter()
+                    .chain([&PARTIAL])
                     .position(|(start, end, _)| manifest(*start, *end).id() == d.batch)
             })
             .collect()
@@ -227,13 +279,16 @@ fn aggregates_two_batches() {
     let input = s.input();
     let out = aggregate(&input, |vkey, bytes| verified.push((*vkey, bytes.to_vec()))).unwrap();
 
-    // Every sub-proof is verified under its program's key, with its exact bytes.
+    // Every sub-proof is verified under its program's key, with its exact
+    // bytes: the DA proofs, then the signature proofs, then the range proofs.
     let expected: Vec<_> = input
         .da
         .iter()
         .map(|b| (DA_VKEY, b.clone()))
+        .chain(input.signatures.iter().map(|b| (SIGNATURE_VKEY, b.clone())))
         .chain(input.ranges.iter().map(|b| (RANGE_VKEY, b.clone())))
         .collect();
+    assert_eq!(expected.len(), 2 + 2 + 3);
     assert_eq!(verified, expected);
 
     let (b1, b2) = (&s.das[0], &s.das[1]);
@@ -243,13 +298,14 @@ fn aggregates_two_batches() {
             network: b1.network,
             instance: b1.instance,
             settlement: SETTLEMENT,
-            profile: b1.profile,
+            profile: h("profile", 0),
             batch: chain_digest(BATCHES_TAG, &[b1.batch, b2.batch]).unwrap(),
             replay: chain_digest(REPLAYS_TAG, &[b1.replay, b2.replay]).unwrap(),
             historyCheckpointID: id(&input.history),
             rollupConfigHash: h("rollup", 0),
             rangeVkeyCommitment: vkey_commitment(&RANGE_VKEY),
             daVkeyCommitment: vkey_commitment(&DA_VKEY),
+            signatureVkeyCommitment: vkey_commitment(&SIGNATURE_VKEY),
             parent: anchor(9),
             post: anchor(25),
         }
@@ -260,6 +316,7 @@ fn aggregates_two_batches() {
 fn one_batch_keeps_its_own_values() {
     let mut s = scenario();
     s.das.truncate(1);
+    s.signatures.truncate(1);
     s.ranges.truncate(2);
     s.facts.truncate(2);
     let out = s.run().unwrap();
@@ -275,7 +332,95 @@ type Change = Box<dyn Fn(&mut Scenario)>;
 fn rejects_broken_links() {
     let base = scenario();
     let cases: Vec<(&str, Change)> = vec![
-        ("no Batch", Box::new(|s| s.das.clear())),
+        (
+            "no Batch",
+            Box::new(|s| {
+                s.das.clear();
+                s.signatures.clear();
+            }),
+        ),
+        (
+            "a Batch without signature proof",
+            Box::new(|s| {
+                s.signatures.pop();
+            }),
+        ),
+        (
+            "a signature proof without Batch",
+            Box::new(|s| s.signatures.push(s.signatures[1])),
+        ),
+        (
+            "signature proofs in another order",
+            Box::new(|s| s.signatures.swap(0, 1)),
+        ),
+        (
+            "signature proof of another network",
+            Box::new(|s| s.signatures[0].network = h("other", 0)),
+        ),
+        (
+            "signature proof under another source profile",
+            Box::new(|s| s.signatures[1].source_profile = h("other", 0)),
+        ),
+        (
+            "signature proof starting late",
+            Box::new(|s| s.signatures[0].start_height += 1),
+        ),
+        (
+            "signature proof ending early",
+            Box::new(|s| s.signatures[0].end_height -= 1),
+        ),
+        (
+            "signature proof from another parent",
+            Box::new(|s| s.signatures[1].parent_block_id = h("other", 0)),
+        ),
+        (
+            "signature proof to another last BlockID",
+            Box::new(|s| s.signatures[1].last_block_id = h("other", 0)),
+        ),
+        (
+            "signature proof of other obligations",
+            Box::new(|s| s.signatures[0].auth_list_commitment = h("other", 0)),
+        ),
+        (
+            // The DA and the range proofs agree on obligations nobody signed.
+            "obligations the signature proof does not cover",
+            Box::new(|s| {
+                s.das[1].authListCommitment = h("other", 0);
+                s.ranges[2].authAfter = h("other", 0);
+            }),
+        ),
+        (
+            "obligations start off the initial commitment",
+            Box::new(|s| s.ranges[0].authBefore = h("other", 0)),
+        ),
+        (
+            "obligations of the second Batch start at the first's end",
+            Box::new(|s| s.ranges[2].authBefore = s.ranges[1].authAfter),
+        ),
+        (
+            "obligations gap inside a Batch",
+            Box::new(|s| s.ranges[1].authBefore = h("other", 0)),
+        ),
+        (
+            "obligations end off the Batch's commitment",
+            Box::new(|s| s.ranges[1].authAfter = h("other", 0)),
+        ),
+        (
+            // The initial commitment names the source profile.
+            "range proofs replayed under another source profile",
+            Box::new(|s| {
+                for d in &mut s.das {
+                    d.sourceProtocolProfile = h("other", 0);
+                }
+                for j in &mut s.signatures {
+                    j.source_profile = h("other", 0);
+                }
+            }),
+        ),
+        (
+            "other profile in a range",
+            Box::new(|s| s.ranges[1].profile = h("other", 0)),
+        ),
         (
             "no range proof",
             Box::new(|s| {
@@ -368,7 +513,7 @@ fn rejects_broken_links() {
             Box::new(|s| {
                 // Continues the last state, so only the coverage check rejects it.
                 let next = da(26, 30);
-                s.ranges.push(range(&next, 26, 30, a0(&next), next.replay));
+                s.ranges.push(range(&next, 26, 30, a0(&next), an(&next)));
                 s.facts.push(facts(26));
             }),
         ),
@@ -417,6 +562,24 @@ fn rejects_broken_links() {
     let mut input = base.input();
     input.da[0].push(0);
     assert!(aggregate(&input, |_, _| {}).is_err());
+    let mut input = base.input();
+    input.signatures[0].push(0);
+    assert!(aggregate(&input, |_, _| {}).is_err());
+    let mut input = base.input();
+    input.signatures[1].pop();
+    assert!(aggregate(&input, |_, _| {}).is_err());
+
+    // The settlement profile is the range proofs', as given.
+    let mut s = scenario();
+    for r in &mut s.ranges {
+        r.profile = h("other", 0);
+    }
+    assert_eq!(s.run().unwrap().profile, h("other", 0));
+    // The signature profile is the signature program's to pin: its key is
+    // committed, and the journals' value is not compared.
+    let mut s = scenario();
+    s.signatures[0].signature_profile = h("other", 0);
+    s.run().unwrap();
 }
 
 /// A change to a history witness.
@@ -487,11 +650,9 @@ fn history_is_authenticated() {
     }
 }
 
-/// From Gloas on a Beacon block proves the parent of its bid's block, and a
-/// fact's Beacon side is not authenticated.
-/// Every Batch must be registered and its blobs covered once by recorded
-/// publications, in the settlement's storage under the checkpoint L1 block's
-/// state root.
+/// Every blob position of every Batch must be published: the settlement's
+/// `publishedBitmap` holds all bits of the Batch, in its storage under the
+/// checkpoint L1 block's state root.
 #[test]
 fn publications_are_authenticated() {
     let s = scenario();
@@ -506,8 +667,7 @@ fn publications_are_authenticated() {
         assert!(error.contains(why), "{what}: {error}");
     };
     assert_eq!(run(&|_| {}).unwrap(), SETTLEMENT);
-    // The first Batch was published by a transaction of 2 blobs and one of 1.
-    assert_eq!(s.input().publications.batches[0].publications.len(), 2);
+    assert_eq!(s.input().publications.bitmaps.len(), 2);
 
     // The account: another address, another account, a proof under another
     // state root.
@@ -528,16 +688,9 @@ fn publications_are_authenticated() {
     });
     // The state root is the one of the checkpoint L1 block's header.
     let (root, witness) = state().witness(&[0, 1]);
-    let ids = [s.das[0].batch, s.das[1].batch];
-    let under = |root| {
-        metis_aggregation::authenticate_publications(
-            &witness,
-            root,
-            SETTLEMENT,
-            h("instance", 0),
-            &ids,
-        )
-    };
+    let batches = [(s.das[0].batch, 3), (s.das[1].batch, 1)];
+    let under =
+        |root| metis_aggregation::authenticate_publications(&witness, root, SETTLEMENT, &batches);
     let header = &s.input().history.headers[0];
     assert_eq!(
         metis_aggregation::publication::state_root(header).unwrap(),
@@ -547,55 +700,50 @@ fn publications_are_authenticated() {
     let error = format!("{:#}", under(h("state", 0)).unwrap_err());
     assert!(error.contains("settlement account proof"), "{error}");
 
-    // The Batches: one witness each, in order, with the Batch's own manifest.
+    // The Batches: one proof each, in order, of the Batch's own bitmap.
     rejects(
         "a Batch without witness",
         "one publication witness per Batch",
         &|i| {
-            i.publications.batches.pop();
+            i.publications.bitmaps.pop();
         },
     );
     rejects(
         "a witness without Batch",
         "one publication witness per Batch",
         &|i| {
-            let extra = i.publications.batches[0].clone();
-            i.publications.batches.push(extra);
+            let extra = i.publications.bitmaps[0].clone();
+            i.publications.bitmaps.push(extra);
         },
     );
     rejects(
         "witnesses in another order",
-        "manifest is not the Batch's",
-        &|i| i.publications.batches.swap(0, 1),
+        "not published in full",
+        &|i| i.publications.bitmaps.swap(0, 1),
     );
     rejects(
-        "the manifest of another Batch",
-        "manifest is not the Batch's",
-        &|i| {
-            i.publications.batches[1].manifest = manifest(26, 30).abi_encode();
-        },
+        "the bitmap proof of another Batch",
+        "not published in full",
+        &|i| i.publications.bitmaps[0] = i.publications.bitmaps[1].clone(),
     );
-    rejects("not a manifest", "Batch manifest", &|i| {
-        i.publications.batches[0].manifest.pop();
-    });
-
-    // The registration: the slot of this Batch, holding its blob count.
-    rejects(
-        "the registration proof of another Batch",
-        "not registered",
-        &|i| {
-            i.publications.batches[0].registration = i.publications.batches[1].registration.clone();
-        },
-    );
-    rejects("no registration proof", "not registered", &|i| {
-        i.publications.batches[0].registration.clear()
+    rejects("no bitmap proof", "not published in full", &|i| {
+        i.publications.bitmaps[0].clear()
     });
     rejects(
-        "a Batch the settlement never registered",
-        "not registered",
+        "a bitmap proof node changed",
+        "not published in full",
         &|i| {
-            // 31..=35 is consecutive to nothing, so replace the second Batch by
-            // one of the same heights and another replay commitment.
+            let node = i.publications.bitmaps[0].last_mut().unwrap();
+            *node.last_mut().unwrap() ^= 1;
+        },
+    );
+    rejects(
+        "a Batch the settlement never published",
+        "not published in full",
+        &|i| {
+            // The second Batch replaced by one of the same heights and another
+            // replay commitment: its bitmap is zero, an absent slot, and the
+            // witness can only prove that absence.
             let mut other = manifest(20, 25);
             other.replayCommitment = h("replay", 99);
             let d = &mut s.das.clone()[1];
@@ -606,82 +754,72 @@ fn publications_are_authenticated() {
             range.batch = d.batch;
             range.accumulatorAfter = d.replay;
             i.ranges[2] = range.encode();
-            i.publications.batches[1].manifest = other.abi_encode();
-        },
-    );
-    rejects(
-        "a manifest with one blob more",
-        "manifest is not the Batch's",
-        &|i| {
-            // Its ID is not the Batch's.
-            let mut longer = manifest(10, 19);
-            longer.blobVersionedHashes.push(h("blob", 0));
-            i.publications.batches[0].manifest = longer.abi_encode();
+            let absent = SyntheticSettlement::new(SETTLEMENT, vec![(d.batch, U256::ZERO)], 500, 0);
+            i.publications.bitmaps[1] = absent.witness(&[0]).1.bitmaps.remove(0);
         },
     );
 
-    // The cover: adjacent recorded publications, every blob once.
-    rejects("blobs left uncovered", "do not cover", &|i| {
-        i.publications.batches[0].publications.pop();
-    });
-    rejects("no publication", "do not cover", &|i| {
-        i.publications.batches[0].publications.clear()
-    });
-    rejects("a publication twice", "outside the Batch", &|i| {
-        let again = i.publications.batches[0].publications[0].clone();
-        i.publications.batches[0].publications.insert(0, again);
-    });
-    rejects("publications in another order", "not recorded", &|i| {
-        i.publications.batches[0].publications.swap(0, 1)
-    });
-    rejects("an empty publication", "outside the Batch", &|i| {
-        i.publications.batches[0].publications[1].count = 0
-    });
+    // The bitmap: exactly the bits of the Batch's blob count.
+    let das = &s.das;
+    let with_blobs = |index: usize, blobs: u32| {
+        move |i: &mut AggregationInput| {
+            let mut d = das[index].clone();
+            d.blobCount = blobs;
+            i.da[index] = d.encode();
+        }
+    };
     rejects(
-        "a publication past the last blob",
-        "outside the Batch",
-        &|i| i.publications.batches[0].publications[1].count = 2,
+        "a Batch of one blob more than published",
+        "not published in full",
+        &with_blobs(0, 4),
     );
     rejects(
-        "blobs split as no transaction carried them",
-        "not recorded",
-        &|i| {
-            let all = &mut i.publications.batches[0].publications;
-            (all[0].count, all[1].count) = (1, 2);
-        },
+        "a Batch of one blob less than published",
+        "not published in full",
+        &with_blobs(0, 2),
     );
     rejects(
-        "one publication for the blobs of two",
-        "not recorded",
-        &|i| {
-            let all = &mut i.publications.batches[0].publications;
-            all.pop();
-            all[0].count = 3;
-        },
+        "a Batch without blobs",
+        "blob count outside the bitmap",
+        &with_blobs(1, 0),
     );
-    rejects("a publication proof node changed", "not recorded", &|i| {
-        let node = i.publications.batches[0].publications[0]
-            .proof
-            .last_mut()
-            .unwrap();
-        *node.last_mut().unwrap() ^= 1;
-    });
     rejects(
-        "the publication of another settlement instance",
-        "not recorded",
-        &|i| {
-            // The same blobs published under another instance are another slot.
-            let other = SyntheticSettlement::new(
-                SETTLEMENT,
-                h("instance", 1),
-                vec![(manifest(10, 19).abi_encode(), vec![2, 1])],
-                500,
-                500,
-            );
-            i.publications.batches[0].publications =
-                other.witness(&[0]).1.batches[0].publications.clone();
-        },
+        "a Batch of more blobs than the bitmap has bits",
+        "blob count outside the bitmap",
+        &with_blobs(1, 257),
     );
+
+    // A Batch published in part: positions 0, 1 and 3 of 4. No blob count
+    // makes its bitmap full.
+    let partial = da(PARTIAL.0, PARTIAL.1);
+    let (root, witness) = state().witness(&[3]);
+    for blobs in [1, 2, 3, 4, 5] {
+        let error = metis_aggregation::authenticate_publications(
+            &witness,
+            root,
+            SETTLEMENT,
+            &[(partial.batch, blobs)],
+        );
+        let error = format!("{:#}", error.unwrap_err());
+        assert!(error.contains("not published in full"), "{blobs}: {error}");
+    }
+    // The same slot once position 2 is published too.
+    let full = SyntheticSettlement::new(
+        SETTLEMENT,
+        vec![(partial.batch, full_bitmap(4).unwrap())],
+        500,
+        500,
+    );
+    let (root, witness) = full.witness(&[0]);
+    metis_aggregation::authenticate_publications(&witness, root, SETTLEMENT, &[(partial.batch, 4)])
+        .unwrap();
+    // The widest bitmap, and the protocol's most blobs.
+    assert_eq!(full_bitmap(256).unwrap(), U256::MAX);
+    assert_eq!(
+        full_bitmap(133).unwrap(),
+        (U256::from(1) << 133) - U256::from(1)
+    );
+    assert_eq!(full_bitmap(1).unwrap(), U256::from(1));
 
     // Without the check the same inputs aggregate: nothing else rejects them.
     let mut input = s.input();
@@ -1003,8 +1141,9 @@ fn a_failed_sub_proof_aborts() {
     });
 }
 
-/// The Rust struct encodes as `abi.encode` of metis `SettlementProofValues`;
-/// the hash is pinned in metis `testProofPublicValuesMatchAggregationProgram`.
+/// The Rust struct encodes as `abi.encode` of metis `SettlementProofValues`
+/// (`ZirenRangeVerifier.sol`); the same vector and hash are pinned in metis
+/// `testProofValuesMatchAggregationProgram`.
 #[test]
 fn settlement_public_values_abi() {
     let word = |i: u64| B256::from(U256::from(i));
@@ -1033,13 +1172,22 @@ fn settlement_public_values_abi() {
         rollupConfigHash: word(8),
         rangeVkeyCommitment: word(9),
         daVkeyCommitment: word(10),
+        signatureVkeyCommitment: word(11),
         parent: anchor(100, 17, 7),
         post: anchor(130, 33, 9),
     };
-    assert_eq!(v.encode().len(), 960);
+    let encoded = v.encode();
+    assert_eq!(encoded.len(), 992);
+    // The signature key commitment is the eleventh word, after the DA one.
+    assert_eq!(encoded[9 * 32..10 * 32], word(10).0);
+    assert_eq!(encoded[10 * 32..11 * 32], word(11).0);
+    println!(
+        "keccak256(abi.encode(SettlementProofValues)) = {}",
+        keccak256(&encoded)
+    );
     assert_eq!(
-        keccak256(v.encode()),
-        b256!("bfa36d4c545c14c866eb73cd55531b61906c1b2a77813111cb0f45f9427f36b0")
+        keccak256(&encoded),
+        b256!("61d0513c90e093246341a279151f3d33e4135df6bd9f7d07b9b2f2c4115778af")
     );
 }
 
@@ -1063,20 +1211,27 @@ fn chain_digest_vectors() {
     }
 }
 
-/// `replay_init` is Metis's A0: on the one-record segment vector, A0 stepped
-/// over the record gives the Manifest's `replayCommitment`, and the same record
-/// pushed into Metis's `ReplayAccumulator` gives the same value.
+/// `replay_init` and `auth_init` are Metis's initial commitments: on the
+/// one-record segment vector, each stepped over the record gives the
+/// Manifest's `replayCommitment` and `authListCommitment`, and the same record
+/// pushed into Metis's `ReplayAccumulator` gives the same values.
 #[test]
-fn replay_init_is_metis_a0() {
+fn replay_and_auth_init_are_metis() {
     use metis_da_blob::{
         BLOB_BYTES, Position, decode_segment,
         manifest::{BatchManifest, ReplayAccumulator},
     };
-    use metis_protocol::{BlockIDDomain, Hash};
+    use metis_protocol::{
+        BlockIDDomain, Hash,
+        normal::ReplayInputs,
+        signature_batch::{append_auth_height, initial_auth_list_commitment},
+    };
+    use ssz::Decode;
     let v: serde_json::Value =
         serde_json::from_str(include_str!("../../da/tests/data/manifest.json")).unwrap();
     let hash = |name: &str| -> B256 { v[name].as_str().unwrap().parse().unwrap() };
     let m: BatchManifest = serde_json::from_value(v["Manifest"].clone()).unwrap();
+    let hashes: Vec<B256> = serde_json::from_value(v["BlobVersionedHashes"].clone()).unwrap();
     let blob: &[u8; BLOB_BYTES] = include_bytes!("../../da/tests/data/blob.bin");
     let position = Position {
         network: m.networkInstanceId.0,
@@ -1085,10 +1240,11 @@ fn replay_init_is_metis_a0() {
         index: 0,
     };
     let payload = position
-        .bind(blob, m.blobVersionedHashes[0].0, m.encodedLength as usize)
+        .bind(blob, hashes[0].0, m.encodedLength as usize)
         .unwrap()
         .payload;
-    let raw = decode_segment(&payload, 4 << 20).unwrap();
+    // `LE32(length) ‖ segment`.
+    let raw = decode_segment(&payload[4..], 4 << 20).unwrap();
     let len = u32::from_le_bytes(raw[..4].try_into().unwrap());
     let record = &raw[4..];
     assert_eq!(record.len(), len as usize);
@@ -1109,8 +1265,83 @@ fn replay_init_is_metis_a0() {
     step.extend_from_slice(keccak256(record_hash).as_slice());
     assert_eq!(keccak256(step), m.replayCommitment);
 
-    let mut metis = ReplayAccumulator::new(&m, BlockIDDomain(Hash(hash("BlockDomain").0))).unwrap();
-    assert_eq!(metis.push(record).unwrap(), m.replayCommitment);
+    let domain = BlockIDDomain(Hash(hash("BlockDomain").0));
+    let inputs = ReplayInputs::from_ssz_bytes(record).unwrap();
+    let source = B256::from(inputs.open.protocol_profile);
+    let initial = auth_init(
+        m.networkInstanceId,
+        source,
+        m.startHeight,
+        m.endHeight,
+        m.parentBlockId,
+    );
+    assert_eq!(
+        initial,
+        initial_auth_list_commitment(
+            m.networkInstanceId,
+            source,
+            m.startHeight,
+            m.endHeight,
+            m.parentBlockId
+        )
+    );
+    assert_eq!(
+        append_auth_height(initial, m.startHeight, &inputs.auth_roots(domain).unwrap()).unwrap(),
+        m.authListCommitment
+    );
+
+    let mut metis = ReplayAccumulator::new(&m, domain).unwrap();
+    assert_eq!(metis.push_replay(&inputs).unwrap(), m.replayCommitment);
+    // Its end checks the obligations commitment too.
+    metis.finish().unwrap();
+}
+
+/// `SignatureJournal` is Metis `SignaturePublicValues`: the journal vector
+/// decodes to the same fields and encodes back to the same bytes.
+#[test]
+fn signature_journal_is_metis() {
+    use alloy_primitives::hex;
+    use metis_protocol::signature_batch::SignaturePublicValues;
+    let v: serde_json::Value = serde_json::from_str(include_str!(
+        "../../da/tests/data/signature-public-values.json"
+    ))
+    .unwrap();
+    let raw = hex::decode(v["journal"].as_str().unwrap()).unwrap();
+    assert_eq!(raw.len(), 208);
+    let ours = SignatureJournal::decode(&raw).unwrap();
+    let metis = SignaturePublicValues::decode(&raw).unwrap();
+    assert_eq!(
+        ours,
+        SignatureJournal {
+            network: metis.network_instance_id,
+            source_profile: metis.source_profile_id,
+            signature_profile: metis.signature_profile_id,
+            start_height: metis.start_height,
+            end_height: metis.end_height,
+            parent_block_id: metis.parent_block_id,
+            last_block_id: metis.last_block_id,
+            auth_list_commitment: metis.auth_list_commitment,
+        }
+    );
+    assert_eq!((ours.start_height, ours.end_height), (1, 6));
+    assert_eq!(ours.encode(), raw);
+    assert_eq!(ours.encode(), metis.encode());
+    // Only the exact length is a journal.
+    assert!(SignatureJournal::decode(&raw[..207]).is_err());
+    let mut longer = raw.clone();
+    longer.push(0);
+    assert!(SignatureJournal::decode(&longer).is_err());
+    assert!(SignatureJournal::decode(&[]).is_err());
+    // Every byte is a field's: no two journals decode alike.
+    for at in 0..raw.len() {
+        let mut changed = raw.clone();
+        changed[at] ^= 1;
+        assert_ne!(
+            SignatureJournal::decode(&changed).unwrap(),
+            ours,
+            "byte {at}"
+        );
+    }
 }
 
 /// The word decoders equal alloy's `abi_decode` and reject what it would not
@@ -1143,36 +1374,45 @@ fn word_decoders_are_strict_abi() {
     assert!(decode_da(&longer).is_err());
     assert!(decode_da(&da[..da.len() - 1]).is_err());
     assert!(decode_range(&da).is_err());
-    // daCodecVersion is word 4 (uint32); its padding must be zero.
-    let mut padded = da.clone();
-    padded[4 * 32] = 1;
-    assert!(decode_da(&padded).is_err());
+    assert_eq!(da.len(), 13 * 32);
+    assert_eq!(range.len(), 33 * 32);
+    // daCodecVersion is word 3 and blobCount word 12 (uint32); their padding
+    // must be zero.
+    for word in [3, 12] {
+        let mut padded = da.clone();
+        padded[word * 32] = 1;
+        assert!(decode_da(&padded).is_err());
+        let mut padded = da.clone();
+        padded[word * 32 + 27] = 1;
+        assert!(decode_da(&padded).is_err());
+    }
     // startHeight is word 5 (uint64).
     let mut padded = range.clone();
     padded[5 * 32 + 23] = 1;
     assert!(decode_range(&padded).is_err());
-    // gloasSlot is word 10 (uint64).
+    // gloasSlot is word 12 (uint64).
     let mut padded = range.clone();
-    padded[10 * 32] = 1;
+    padded[12 * 32] = 1;
     assert!(decode_range(&padded).is_err());
-    // parent.outbox.present is word 17 (bool).
+    // parent.outbox.present is word 19 (bool).
     let mut flag = range.clone();
-    flag[17 * 32 + 31] = 2;
+    flag[19 * 32 + 31] = 2;
     assert!(decode_range(&flag).is_err());
-    flag[17 * 32 + 31] = 0;
+    flag[19 * 32 + 31] = 0;
     assert!(!decode_range(&flag).unwrap().parent.outbox.present);
 }
 
 /// Proofs of a node (`eth_getProof` of anvil) for a contract holding
-/// `batchBlobCount` and `publications` at the slots of `L1Settlement`,
-/// written with `batchId` and `publicationId` of Metis `BatchManifest.sol`:
-/// three Batches of 3, 1 and 133 blobs in 2, 1 and 23 publications.
+/// `publishedBitmap` at the slot of `L1Settlement`, written with `batchId` of
+/// Metis `BatchManifest.sol` and the bit arithmetic of `publishDA`: three
+/// Batches of 3, 1 and 133 blobs published in 2, 1 and 23 transactions, and
+/// one of 5 blobs whose position 2 was never published.
 #[test]
 fn node_proofs_authenticate() {
     use alloy_primitives::hex;
+    use alloy_sol_types::SolType;
     use metis_aggregation::{
-        PublicationWitness, authenticate_publications,
-        publication::{BatchPublications, Publication, state_root},
+        PublicationWitness, authenticate_publications, publication::state_root,
         witness::account_rlp,
     };
     let v: serde_json::Value =
@@ -1191,8 +1431,24 @@ fn node_proofs_authenticate() {
     assert_eq!(root, word(&v["stateRoot"]));
 
     let account = &v["account"];
-    let batches = v["batches"].as_array().unwrap();
-    let witness = PublicationWitness {
+    let all = v["batches"].as_array().unwrap();
+    // The IDs are the Manifests', and the blob counts follow from them as in
+    // the DA guest.
+    let batches: Vec<(B256, u32)> = all
+        .iter()
+        .map(|b| {
+            let manifest = <Manifest as SolType>::abi_decode(&bytes(&b["manifest"])).unwrap();
+            assert_eq!(manifest.id(), word(&b["id"]));
+            let blobs = (manifest.encodedLength as usize).div_ceil(BLOB_CAPACITY) as u32;
+            assert_eq!(u64::from(blobs), b["blobs"].as_u64().unwrap());
+            (manifest.id(), blobs)
+        })
+        .collect();
+    assert_eq!(
+        batches.iter().map(|b| b.1).collect::<Vec<_>>(),
+        [3, 1, 133, 5]
+    );
+    let witness = |indices: &[usize]| PublicationWitness {
         account: account_rlp(
             number(&account["nonce"]).to(),
             number(&account["balance"]),
@@ -1200,31 +1456,20 @@ fn node_proofs_authenticate() {
             word(&account["codeHash"]),
         ),
         account_proof: nodes(&v["accountProof"]),
-        batches: batches
-            .iter()
-            .map(|b| BatchPublications {
-                manifest: bytes(&b["manifest"]),
-                registration: nodes(&b["registrationProof"]),
-                publications: b["lengths"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .zip(b["publicationProofs"].as_array().unwrap())
-                    .map(|(count, proof)| Publication {
-                        count: count.as_u64().unwrap() as u32,
-                        proof: nodes(proof),
-                    })
-                    .collect(),
-            })
-            .collect(),
+        bitmaps: indices.iter().map(|i| nodes(&all[*i]["proof"])).collect(),
     };
-    let ids: Vec<B256> = batches.iter().map(|b| word(&b["id"])).collect();
     let settlement: Address = v["address"].as_str().unwrap().parse().unwrap();
-    let instance = word(&v["instance"]);
-    authenticate_publications(&witness, root, settlement, instance, &ids).unwrap();
-    assert_eq!(witness.batches[2].publications.len(), 23);
+    authenticate_publications(&witness(&[0, 1, 2]), root, settlement, &batches[..3]).unwrap();
+    assert_eq!(number(&all[2]["bitmap"]), full_bitmap(133).unwrap());
 
-    // Under another instance the publications are other slots.
-    let error = authenticate_publications(&witness, root, settlement, B256::ZERO, &ids);
-    assert!(format!("{:#}", error.unwrap_err()).contains("not recorded"));
+    // The Batch published in part holds 0b11011.
+    assert_eq!(number(&all[3]["bitmap"]), U256::from(0b11011));
+    let partial = authenticate_publications(&witness(&[3]), root, settlement, &batches[3..]);
+    assert!(format!("{:#}", partial.unwrap_err()).contains("not published in full"));
+    // Under another blob count a Batch's bitmap is not full.
+    let fewer = authenticate_publications(&witness(&[2]), root, settlement, &[(batches[2].0, 132)]);
+    assert!(format!("{:#}", fewer.unwrap_err()).contains("not published in full"));
+    // Another contract has no such storage.
+    let other = authenticate_publications(&witness(&[0]), root, Address::ZERO, &batches[..1]);
+    assert!(format!("{:#}", other.unwrap_err()).contains("settlement account proof"));
 }

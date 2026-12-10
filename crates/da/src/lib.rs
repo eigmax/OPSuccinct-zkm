@@ -1,15 +1,18 @@
 //! The Metis DA guest: proves that the blobs of one Batch are the blobs its
-//! Manifest's versioned hashes commit to, and that they decode to the
-//! ReplayRecords the Manifest commits to.
+//! Manifest's `blobHashesRoot` commits to, and that they decode to the
+//! unsigned replay inputs the Manifest commits to.
 //!
 //! The checks are Metis's (`metis-da-blob`, `BatchManifest::bind_replay`); the
-//! blob evaluation, the replay commitment and the KZG batch check are
+//! blob evaluation, the record chain and the KZG batch check are
 //! reimplemented here for the zkVM precompiles and tested for equality with
 //! Metis's and `kzg-rs`'s:
 //!
-//! - the Manifest has the claimed BatchID and the development codec version;
-//! - there are exactly `ceil(encodedLength / 126976)` blobs, one per listed
-//!   versioned hash;
+//! - the Manifest is the canonical encoding of its ten words and has the
+//!   development codec version;
+//! - there are exactly `N = ceil(encodedLength / 126976)` blobs and as many
+//!   versioned hashes, and the position-bound Merkle root of the ordered
+//!   hashes is the Manifest's `blobHashesRoot` (`blob_hash_root`, the same
+//!   root `publishDA` authenticates transaction blobs against);
 //! - every field element starts with a zero byte, and only the last blob is
 //!   partly used, with zero padding;
 //! - per blob, the challenge `z = HashToField(METIS_KZG_BINDING_V1, network,
@@ -21,21 +24,34 @@
 //!   with one batched pairing check (`kzg-rs`'s, computed in [`kzg`]). Since
 //!   `z` is derived from the blob itself, this binds the decoded blob to the
 //!   versioned hash;
-//! - the BatchStream splits into Segments that decode exactly (NONE or Zstd),
-//!   within the Segment and Batch size limits;
-//! - the records are canonical SSZ, at consecutive heights from `startHeight`
-//!   to `endHeight`, of the Manifest's network and source profile, each the
-//!   child of the previous BlockID starting from `parentBlockId`, ending at
-//!   `lastBlockId`, and their accumulator equals `replayCommitment`.
+//! - the BatchStream is `LE32(length) ‖ segments` with an exact length, and
+//!   the Segments decode exactly (NONE or Zstd), within the Segment and Batch
+//!   size limits;
+//! - the records are canonical SSZ `ReplayInputs` whose Open, Selection and
+//!   body are the ones their header commits to, at consecutive heights from
+//!   `startHeight` to `endHeight`, of the Manifest's network and of one
+//!   source protocol profile, each the child of the previous BlockID starting
+//!   from `parentBlockId` and ending at `lastBlockId`; their accumulator
+//!   equals `replayCommitment`, and the fold of their signature obligations
+//!   equals `authListCommitment` (see [`replay`]).
 //!
-//! The BatchID commits to every versioned hash, and `L1Settlement.acceptRange`
-//! checks that those hashes are exactly the blobs registered by `publishDA`;
-//! it does not open blobs itself. The aggregation guest checks that the DA
-//! public values equal its own.
+//! The records carry no signatures. The signature program checks them against
+//! the same `authListCommitment`, and the aggregation guest requires both to
+//! agree with the range proofs.
+//!
+//! The Manifest no longer names the settlement profile or the source protocol
+//! profile. The source profile committed here is the one the records carry
+//! (`open.protocol_profile`, the same in every record of the Batch); the range
+//! guest replays the same records and rejects a profile other than the one its
+//! pinned configuration schedules. `blobCount` is committed so that the
+//! aggregation guest can require every blob position to be published
+//! (`publishedBitmap[BatchID] == 2^N - 1`).
 use alloy_primitives::{B256, keccak256};
 use alloy_sol_types::{SolType, SolValue, sol};
 use anyhow::{Result, anyhow, ensure};
 use kzg_rs::{Bytes32, kzg_proof};
+#[cfg(feature = "prove")]
+use metis_da_blob::manifest::blob_hash_root;
 use metis_da_blob::{BLOB_BYTES, Position, decode_segment, manifest::BatchManifest};
 use metis_protocol::{BlockIDDomain, Hash};
 use serde::{Deserialize, Serialize};
@@ -45,7 +61,10 @@ pub mod fr;
 pub mod kzg;
 pub mod replay;
 
-pub use metis_da_blob::{CAPACITY as BLOB_CAPACITY, manifest::BatchManifest as Manifest};
+pub use metis_da_blob::{
+    CAPACITY as BLOB_CAPACITY,
+    manifest::{BatchManifest as Manifest, MAX_BATCH_BYTES},
+};
 
 /// Input of the DA guest. Nothing in it is trusted: every field either is
 /// checked here or appears in the public values.
@@ -53,13 +72,16 @@ pub use metis_da_blob::{CAPACITY as BLOB_CAPACITY, manifest::BatchManifest as Ma
 pub struct DaInput {
     /// `abi.encode(BatchManifest)`, as registered by `publishDA`.
     pub manifest: Vec<u8>,
+    /// The versioned hashes of the Batch's blobs, 32 bytes each, concatenated
+    /// in blob order. Checked against the Manifest's `blobHashesRoot`.
+    pub blob_hashes: Vec<u8>,
     /// Settlement instance ID; part of every blob's KZG challenge. Public.
     pub settlement_instance: [u8; 32],
     /// BlockID domain of the source profile, used to chain BlockIDs. Public.
     pub block_id_domain: [u8; 32],
-    /// The Batch's blobs, 131072 bytes each, concatenated in Manifest order.
+    /// The Batch's blobs, 131072 bytes each, concatenated in blob order.
     pub blobs: Vec<u8>,
-    /// Per blob, in Manifest order, its 48-byte KZG commitment and then the
+    /// Per blob, in blob order, its 48-byte KZG commitment and then the
     /// 48-byte KZG proof of its evaluation at the blob's challenge `z`.
     pub kzg: Vec<u8>,
 }
@@ -68,16 +90,16 @@ pub struct DaInput {
 pub const KZG_BYTES_PER_BLOB: usize = 96;
 
 sol! {
-    /// Public values of the DA guest, committed as `abi.encode(DaPublicValues)`.
+    /// Public values of the DA guest, committed as `abi.encode(DaPublicValues)`:
+    /// thirteen static words.
     #[derive(Debug, PartialEq, Eq)]
     struct DaPublicValues {
         /// Manifest `networkInstanceId`.
         bytes32 network;
         /// Settlement instance the KZG challenges were bound to.
         bytes32 instance;
-        /// Manifest `settlementProfileId`.
-        bytes32 profile;
-        /// Manifest `sourceProtocolProfileId`; every record is of this profile.
+        /// Source protocol profile of the records (`open.protocol_profile`),
+        /// the same in every record of the Batch.
         bytes32 sourceProtocolProfile;
         /// Manifest `daCodecVersion`.
         uint32 daCodecVersion;
@@ -95,6 +117,10 @@ sol! {
         bytes32 lastBlockId;
         /// Manifest `replayCommitment`, recomputed from the decoded records.
         bytes32 replay;
+        /// Manifest `authListCommitment`, recomputed from the decoded records.
+        bytes32 authListCommitment;
+        /// Number of blobs of the Batch, `ceil(encodedLength / 126976)`.
+        uint32 blobCount;
     }
 }
 
@@ -111,8 +137,8 @@ impl DaPublicValues {
 
 /// Development codec version (Metis `metis-da-blob`).
 const DEVELOPMENT_CODEC_VERSION: u32 = 1;
-/// Batch encoded and raw byte limit (Metis `metis-da-blob`).
-const MAX_BATCH_BYTES: usize = 16 << 20;
+/// Bytes of the BatchStream length prefix (Metis `metis-da-blob`).
+const STREAM_EXTENT_BYTES: usize = 4;
 /// Segment raw byte limit (Metis `metis-da-blob`).
 const MAX_SEGMENT_BYTES: usize = 4 << 20;
 /// Bytes of the Segment header `(codec u16, count u32, raw u64, encoded u64)`.
@@ -132,6 +158,9 @@ pub fn verify(input: &DaInput) -> Result<DaPublicValues> {
     );
     let (blobs, rest) = input.blobs.as_chunks::<BLOB_BYTES>();
     ensure!(rest.is_empty(), "blob bytes are not whole blobs");
+    let (hashes, rest) = input.blob_hashes.as_chunks::<32>();
+    ensure!(rest.is_empty(), "blob hash bytes are not whole hashes");
+    let hashes: Vec<B256> = hashes.iter().copied().map(B256::from).collect();
 
     let batch = manifest.id();
     let instance = B256::from(input.settlement_instance);
@@ -139,14 +168,12 @@ pub fn verify(input: &DaInput) -> Result<DaPublicValues> {
         manifest.daCodecVersion == DEVELOPMENT_CODEC_VERSION,
         "unexpected batch or codec"
     );
+    // The encoded length is in range, there is one hash per blob position and
+    // the ordered hashes have the Manifest's root.
+    manifest.verify_blob_hashes(&hashes)?;
+    ensure!(blobs.len() == hashes.len(), "invalid carrier length");
     let mut replay = replay::Replay::new(&manifest, BlockIDDomain(Hash(input.block_id_domain)))?;
     let length = usize::try_from(manifest.encodedLength)?;
-    ensure!(
-        (1..=MAX_BATCH_BYTES).contains(&length)
-            && blobs.len() == length.div_ceil(BLOB_CAPACITY)
-            && blobs.len() == manifest.blobVersionedHashes.len(),
-        "invalid carrier length"
-    );
     let (kzg, rest) = input.kzg.as_chunks::<KZG_BYTES_PER_BLOB>();
     ensure!(
         rest.is_empty() && kzg.len() == blobs.len(),
@@ -159,12 +186,7 @@ pub fn verify(input: &DaInput) -> Result<DaPublicValues> {
     let mut proofs = Vec::with_capacity(blobs.len());
     let mut points = Vec::with_capacity(blobs.len());
     let mut claims = Vec::with_capacity(blobs.len());
-    for (index, ((blob, hash), kzg)) in blobs
-        .iter()
-        .zip(&manifest.blobVersionedHashes)
-        .zip(kzg)
-        .enumerate()
-    {
+    for (index, ((blob, hash), kzg)) in blobs.iter().zip(&hashes).zip(kzg).enumerate() {
         let (commitment, proof) = kzg.split_at(48);
         ensure!(
             *hash == versioned_hash(commitment),
@@ -188,8 +210,18 @@ pub fn verify(input: &DaInput) -> Result<DaPublicValues> {
         "KZG proofs do not open the blobs' commitments"
     );
 
-    let mut budget = MAX_BATCH_BYTES;
-    let mut segments = stream.as_slice();
+    // BatchStream: `LE32(segment stream length) ‖ segment stream`.
+    ensure!(
+        (STREAM_EXTENT_BYTES + 1..=MAX_BATCH_BYTES).contains(&stream.len()),
+        "invalid Proven Replay stream extent"
+    );
+    let (extent, mut segments) = stream.split_at(STREAM_EXTENT_BYTES);
+    ensure!(
+        u32::from_le_bytes(extent.try_into()?) as usize == segments.len(),
+        "invalid Proven Replay stream extent"
+    );
+    // The expanded budget charges the length prefix too.
+    let mut budget = MAX_BATCH_BYTES - STREAM_EXTENT_BYTES;
     while !segments.is_empty() {
         let header = segments
             .get(..SEGMENT_HEADER_BYTES)
@@ -215,13 +247,15 @@ pub fn verify(input: &DaInput) -> Result<DaPublicValues> {
         }
         segments = tail;
     }
+    let source_profile = replay
+        .source_profile()
+        .ok_or_else(|| anyhow!("batch without records"))?;
     replay.finish()?;
 
     Ok(DaPublicValues {
         network: manifest.networkInstanceId,
         instance,
-        profile: manifest.settlementProfileId,
-        sourceProtocolProfile: manifest.sourceProtocolProfileId,
+        sourceProtocolProfile: source_profile,
         daCodecVersion: manifest.daCodecVersion,
         blockIdDomain: B256::from(input.block_id_domain),
         batch,
@@ -230,6 +264,8 @@ pub fn verify(input: &DaInput) -> Result<DaPublicValues> {
         parentBlockId: manifest.parentBlockId,
         lastBlockId: manifest.lastBlockId,
         replay: manifest.replayCommitment,
+        authListCommitment: manifest.authListCommitment,
+        blobCount: u32::try_from(blobs.len())?,
     })
 }
 
@@ -259,8 +295,9 @@ fn scalar(bytes: [u8; 32]) -> Result<bls12_381::Scalar> {
 
 /// Host side: [`DaInput::kzg`] for a Batch, computed with `c-kzg` from the
 /// blobs and the challenges [`bind`] derives. Also checks that `c-kzg`'s
-/// evaluation equals [`bind`]'s and that each commitment matches its
-/// versioned hash.
+/// evaluation equals [`bind`]'s and that the blobs' versioned hashes have the
+/// Manifest's `blobHashesRoot`. [`blob_hashes`] gives [`DaInput::blob_hashes`]
+/// from the result.
 #[cfg(feature = "prove")]
 pub fn kzg_witness(
     manifest: &[u8],
@@ -271,16 +308,16 @@ pub fn kzg_witness(
         .map_err(|e| anyhow!("invalid manifest encoding: {e}"))?;
     let (blobs, rest) = blobs.as_chunks::<BLOB_BYTES>();
     ensure!(rest.is_empty(), "blob bytes are not whole blobs");
-    ensure!(
-        blobs.len() == manifest.blobVersionedHashes.len(),
-        "one blob per versioned hash"
-    );
     let settings = c_kzg::ethereum_kzg_settings(0);
     let domain = fr::Domain::new();
     let length = usize::try_from(manifest.encodedLength)?;
     let batch = manifest.id();
     let mut out = Vec::with_capacity(blobs.len() * KZG_BYTES_PER_BLOB);
-    for (index, (blob, hash)) in blobs.iter().zip(&manifest.blobVersionedHashes).enumerate() {
+    let mut hashes = Vec::with_capacity(blobs.len());
+    for (index, blob) in blobs.iter().enumerate() {
+        let carrier = c_kzg::Blob::from_bytes(blob)?;
+        let commitment = settings.blob_to_kzg_commitment(&carrier)?;
+        let hash = versioned_hash(commitment.as_slice());
         let position = Position {
             network: manifest.networkInstanceId.0,
             settlement: settlement_instance,
@@ -291,12 +328,6 @@ pub fn kzg_witness(
             .saturating_sub(index * BLOB_CAPACITY)
             .min(BLOB_CAPACITY);
         let bound = bind(&position, blob, hash.0, used, &domain)?;
-        let carrier = c_kzg::Blob::from_bytes(blob)?;
-        let commitment = settings.blob_to_kzg_commitment(&carrier)?;
-        ensure!(
-            versioned_hash(commitment.as_slice()) == *hash,
-            "blob {index} does not match its versioned hash"
-        );
         let (proof, y) = settings.compute_kzg_proof(&carrier, &c_kzg::Bytes32::new(bound.point))?;
         ensure!(
             *y == bound.claim,
@@ -304,18 +335,36 @@ pub fn kzg_witness(
         );
         out.extend_from_slice(commitment.as_slice());
         out.extend_from_slice(proof.as_slice());
+        hashes.push(hash);
     }
+    ensure!(
+        blob_hash_root(&hashes) == manifest.blobHashesRoot,
+        "blobs do not match the Manifest's blob hashes root"
+    );
     Ok(out)
 }
 
-/// Host side: the Batch of `input` with every record's `original_input`
-/// replaced by pseudo-random bytes of the same length, and the Manifest's
-/// replay commitment and versioned hashes and the KZG commitments and proofs
-/// recomputed. For measuring: records of test archives are mostly zero bytes,
-/// and [`fr::Domain::evaluate`] skips zero field elements. Needs NONE segments.
+/// Host side: [`DaInput::blob_hashes`] of the blobs whose commitments
+/// [`DaInput::kzg`] holds.
+pub fn blob_hashes(kzg: &[u8]) -> Vec<u8> {
+    kzg.as_chunks::<KZG_BYTES_PER_BLOB>()
+        .0
+        .iter()
+        .flat_map(|opening| versioned_hash(&opening[..48]).0)
+        .collect()
+}
+
+/// Host side: the Batch of `input` with the transactions of every record's
+/// candidate replaced by pseudo-random bytes of the same length, and the
+/// Manifest's commitments, the versioned hashes and the KZG commitments and
+/// proofs recomputed. For measuring: records of test archives are mostly zero
+/// bytes, and [`fr::Domain::evaluate`] skips zero field elements. A candidate
+/// that is not a canonical SSZ `Input` is replaced whole. Needs NONE segments,
+/// and records without key reveals, whose winning bid commits to the
+/// candidate bytes.
 #[cfg(feature = "prove")]
 pub fn dense_batch(input: &DaInput) -> Result<DaInput> {
-    use metis_protocol::normal::{OriginalBytes, ReplayRecord};
+    use metis_protocol::normal::{Input, OriginalBytes, ReplayInputs};
     use ssz::{Decode, Encode};
 
     let mut manifest = <BatchManifest as SolType>::abi_decode(&input.manifest)
@@ -329,12 +378,23 @@ pub fn dense_batch(input: &DaInput) -> Result<DaInput> {
         .flat_map(|element| &element[1..])
         .copied()
         .collect();
-    ensure!(length <= stream.len(), "blobs shorter than the stream");
+    ensure!(
+        (STREAM_EXTENT_BYTES..=stream.len()).contains(&length),
+        "blobs shorter than the stream"
+    );
     stream.truncate(length);
 
     let mut replay = replay::Replay::new(&manifest, BlockIDDomain(Hash(input.block_id_domain)))?;
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-    let mut at = 0;
+    let mut fill = |bytes: &mut [u8]| {
+        for byte in bytes {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *byte = (state >> 56) as u8;
+        }
+    };
+    let mut at = STREAM_EXTENT_BYTES;
     while at < stream.len() {
         let header = &stream[at..at + SEGMENT_HEADER_BYTES];
         ensure!(header[..2] == [0, 0], "segment is not NONE-coded");
@@ -345,23 +405,31 @@ pub fn dense_batch(input: &DaInput) -> Result<DaInput> {
         while at < end {
             let len = u32::from_le_bytes(stream[at..at + 4].try_into()?) as usize;
             let bytes = &mut stream[at + 4..at + 4 + len];
-            let mut record = ReplayRecord::from_ssz_bytes(bytes)
+            let mut record = ReplayInputs::from_ssz_bytes(bytes)
                 .map_err(|e| anyhow!("invalid record SSZ: {e:?}"))?;
-            let mut random = vec![0u8; record.original_input.len()];
-            for byte in &mut random {
-                state = state
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                *byte = (state >> 56) as u8;
+            let mut candidate = record.original_input.to_vec();
+            match Input::from_ssz_bytes(&candidate) {
+                Ok(mut parsed) if parsed.as_ssz_bytes() == candidate => {
+                    for transaction in parsed.transactions.iter_mut() {
+                        let mut random = transaction.to_vec();
+                        fill(&mut random);
+                        *transaction = OriginalBytes::new(random)
+                            .map_err(|e| anyhow!("record transaction: {e:?}"))?;
+                    }
+                    candidate = parsed.as_ssz_bytes();
+                }
+                _ => fill(&mut candidate),
             }
             record.original_input =
-                OriginalBytes::new(random).map_err(|e| anyhow!("record input: {e:?}"))?;
+                OriginalBytes::new(candidate).map_err(|e| anyhow!("record input: {e:?}"))?;
             bytes.copy_from_slice(&record.as_ssz_bytes());
             replay.push(bytes)?;
             at += 4 + len;
         }
     }
-    manifest.replayCommitment = replay.digest();
+    let (digest, auth) = (replay.digest(), replay.auth());
+    manifest.replayCommitment = digest;
+    manifest.authListCommitment = auth;
 
     let settings = c_kzg::ethereum_kzg_settings(0);
     let mut blobs = vec![0u8; input.blobs.len()];
@@ -373,17 +441,17 @@ pub fn dense_batch(input: &DaInput) -> Result<DaInput> {
     {
         element[1..1 + chunk.len()].copy_from_slice(chunk);
     }
-    for (hash, blob) in manifest
-        .blobVersionedHashes
-        .iter_mut()
-        .zip(blobs.as_chunks::<BLOB_BYTES>().0)
-    {
+    let mut hashes = Vec::new();
+    for blob in blobs.as_chunks::<BLOB_BYTES>().0 {
         let commitment = settings.blob_to_kzg_commitment(&c_kzg::Blob::from_bytes(blob)?)?;
-        *hash = versioned_hash(commitment.as_slice());
+        hashes.push(versioned_hash(commitment.as_slice()));
     }
+    manifest.blobHashesRoot = blob_hash_root(&hashes);
     let manifest = manifest.abi_encode();
+    let kzg = kzg_witness(&manifest, input.settlement_instance, &blobs)?;
     Ok(DaInput {
-        kzg: kzg_witness(&manifest, input.settlement_instance, &blobs)?,
+        blob_hashes: blob_hashes(&kzg),
+        kzg,
         manifest,
         settlement_instance: input.settlement_instance,
         block_id_domain: input.block_id_domain,

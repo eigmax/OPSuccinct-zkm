@@ -26,3 +26,4 @@ metis-aggregation = { path = ".", features = ["witness"] }
 metis-da-blob = { workspace = true }
 metis-protocol = { workspace = true }
 serde_json = { workspace = true }
+ethereum_ssz = "0.10"

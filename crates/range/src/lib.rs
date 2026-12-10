@@ -1,12 +1,28 @@
 //! Inputs, replay and public values of the Metis range guest.
 //!
-//! A range proof replays the records of consecutive heights of one Batch with
-//! Metis `RangeReplay`, either from Genesis or from an accepted parent, and
-//! commits [`RangePublicValues`]. The aggregation guest joins range proofs
-//! to each other and to the Batch's DA proof.
+//! A range proof replays the unsigned records of consecutive heights of one
+//! Batch with Metis `RangeReplay`, either from Genesis or from an accepted
+//! parent, and commits [`RangePublicValues`]. The aggregation guest joins
+//! range proofs to each other, to the Batch's DA proof and to the Batch's
+//! signature proof.
 //!
-//! Records and witnesses are authenticated by the replay itself, against the
-//! signed parent head. L1 sources are not: the replay runs with Metis
+//! The records carry no signatures. The replay authenticates everything else
+//! about a record against the parent state: its height, parent, network and
+//! profiles, the validator and the winning sequencer as the parent state
+//! binds them, the auction, the selection and the result. It returns, per
+//! height, the roots of the signature obligations this leaves open: the
+//! winning Bid by the sequencer's key, the recovery notice if there is one
+//! and the result by the validator's key, and the key-reveal proofs of
+//! possession. The guest folds them into a rolling commitment, as it folds
+//! the records into the replay accumulator: `authAfter` is `authBefore`
+//! extended by Metis `append_auth_height(auth, height, roots)` for every
+//! height. `authBefore` is an input and is committed as given. A range proof
+//! therefore shows a transition only on the condition that those obligations
+//! are signed; aggregation requires the fold of a whole Batch to run from the
+//! Batch's initial commitment to the `authListCommitment` the signature
+//! program proved signatures for.
+//!
+//! L1 sources are not authenticated by the replay either: it runs with Metis
 //! `Finality::External`, which checks only that a source's fields are those
 //! of its execution header and that its finalized Beacon header proves that
 //! header's hash. No light client runs. What the replay trusts is therefore
@@ -14,15 +30,25 @@
 //!
 //! - the parent state, committed as `parent`;
 //! - the rollup configuration, committed as [`RollupConfig::hash`];
+//! - that the obligations folded into `authAfter` are signed;
 //! - that the execution block of every L1 source it used is finalized
 //!   Ethereum history. The sources are committed as History Facts (see
 //!   [`fact`]), and the aggregation guest authenticates each under a
 //!   checkpoint registered on L1. A range proof is sound only together with
-//!   that check.
+//!   those checks.
+//!
+//! The source protocol profile is pinned here. The replay computes the
+//! protocol and execution profiles of every height from the protocol's
+//! profile definition, which is compiled into `metis-execution-stf`, and the
+//! Hub upgrade heights of the rollup configuration, and rejects a record
+//! whose `open.protocol_profile` or `open.execution_profile` is another
+//! (`signed instance or profile mismatch`). Since the records are the ones
+//! the DA proof read, the source profile the DA proof commits is that
+//! profile; this guest does not commit it again.
 //!
 //! `instance`, `profile` and `batch` are settlement context that the replay
-//! does not use. They are committed as given, and aggregation checks them
-//! against the DA proof of the Batch.
+//! does not use. They are committed as given; aggregation checks `instance`
+//! and `batch` against the DA proof of the Batch and commits `profile`.
 use alloy_primitives::{B256, Bytes, keccak256};
 use alloy_sol_types::SolValue;
 use anyhow::{Context, Result, anyhow, ensure};
@@ -33,7 +59,8 @@ use metis_execution_stf::replay::{GenesisIdentity, OutboxSchedule, ParentState, 
 use metis_protocol::{
     bridge::Checkpoint,
     l1::{Anchor, Finality},
-    normal::Head,
+    normal::{Head, ReplayInputs},
+    signature_batch::append_auth_height,
 };
 use num_bigint::BigUint;
 use serde::{Deserialize, Serialize};
@@ -136,6 +163,11 @@ pub enum Start {
 pub struct ParentInput {
     /// SSZ `normal::Header` of the parent height.
     pub header: Vec<u8>,
+    /// RLP of the execution header the parent header names by hash: the
+    /// parent's own block if the parent is a NORMAL height, else the last
+    /// execution block before it. It gives the execution height and state
+    /// root, which the result header does not carry.
+    pub execution_header: Vec<u8>,
     /// Outbox checkpoint after the parent height.
     pub outbox: Option<OutboxState>,
     /// L1 source the parent CL state publishes.
@@ -200,10 +232,10 @@ impl From<&L1Source> for Anchor {
     }
 }
 
-/// The inputs of one height, as `RangeReplay::advance` takes them.
+/// The inputs of one height, as `RangeReplay::advance_unsigned` takes them.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HeightInput {
-    /// SSZ `ReplayRecord`, the bytes the DA proof decoded.
+    /// SSZ `ReplayInputs`, the unsigned record: the bytes the DA proof decoded.
     pub record: Vec<u8>,
     /// RLP replay Witness.
     pub witness: Vec<u8>,
@@ -227,12 +259,17 @@ pub struct RangeInput {
     pub batch: B256,
     /// Batch replay accumulator before the first height.
     pub accumulator_before: B256,
+    /// Commitment to the Batch's signature obligations before the first
+    /// height: Metis `initial_auth_list_commitment` for the first range of a
+    /// Batch, else the `authAfter` of the range before. Committed as given.
+    pub auth_before: B256,
     pub start: Start,
     /// At least one height, consecutive from the start's height + 1.
     pub heights: Vec<HeightInput>,
 }
 
-/// One step of the Batch replay accumulator (Metis `ReplayAccumulator::push`):
+/// One step of the Batch replay accumulator (Metis `ReplayAccumulator::push_replay`)
+/// over the SSZ `ReplayInputs` of a height:
 /// `keccak256(keccak256("METIS_REPLAY_STEP_V1") ‖ accumulator ‖
 /// keccak256(keccak256("METIS_REPLAY_RECORD_V1") ‖ height ‖ len ‖ record))`,
 /// height 8 and length 4 bytes big-endian.
@@ -380,6 +417,7 @@ pub fn replay(input: &RangeInput) -> Result<RangeOutput> {
             Finality::External,
             ParentState {
                 header: &resume.header,
+                execution_header: &resume.execution_header,
                 outbox: resume.outbox.map(|c| Checkpoint {
                     identity: c.identity,
                     root: c.root,
@@ -401,6 +439,7 @@ pub fn replay(input: &RangeInput) -> Result<RangeOutput> {
     facts.insert(fact(range.published()));
     let parent = state_anchor(range.head(), range.outbox());
     let mut accumulator = input.accumulator_before;
+    let mut auth = input.auth_before;
     for height in &input.heights {
         let history: Option<serde_json::Value> = height
             .history
@@ -410,8 +449,13 @@ pub fn replay(input: &RangeInput) -> Result<RangeOutput> {
             .context("History JSON")?;
         let bytes =
             |items: &[Vec<u8>]| -> Vec<Bytes> { items.iter().cloned().map(Bytes::from).collect() };
-        range.advance(
-            &height.record,
+        // The accumulator is over the given bytes. It reaches the DA proof's
+        // only if they are the canonical bytes the DA proof decoded, so the
+        // encoding needs no check here.
+        let record = ReplayInputs::from_ssz_bytes(&height.record)
+            .map_err(|e| anyhow!("record SSZ: {e:?}"))?;
+        let (_, roots) = range.advance_unsigned(
+            record,
             &height.witness,
             &height.header,
             &bytes(&height.requests),
@@ -419,6 +463,9 @@ pub fn replay(input: &RangeInput) -> Result<RangeOutput> {
             history.as_ref(),
         )?;
         accumulator = replay_step(accumulator, range.head().h, &height.record)?;
+        // The obligations the replay derived from the parent roles, still to
+        // be shown signed.
+        auth = append_auth_height(auth, range.head().h, &roots)?;
         if history.is_some() {
             // The source this History authenticated: pending, or already published.
             facts.insert(fact(range.pending().unwrap_or(range.published())));
@@ -447,6 +494,8 @@ pub fn replay(input: &RangeInput) -> Result<RangeOutput> {
             endHeight: post.consensusHeight,
             accumulatorBefore: input.accumulator_before,
             accumulatorAfter: accumulator,
+            authBefore: input.auth_before,
+            authAfter: auth,
             historyFactsDigest: history_facts_digest(&facts),
             gloasSlot: gloas_slot,
             parent,

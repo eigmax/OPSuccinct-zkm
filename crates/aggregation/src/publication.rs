@@ -1,57 +1,42 @@
-//! Authentication of Batch registrations and DA publications in the storage
-//! of `L1Settlement`, under the state root of the checkpoint L1 block.
+//! Authentication of DA publications in the storage of `L1Settlement`, under
+//! the state root of the checkpoint L1 block.
 //!
-//! `publishDA` registers a Batch by `batchBlobCount[BatchID] = blobs` and
-//! records each blob transaction by `publications[PublicationID] = true`.
-//! Neither is ever cleared, so what holds in the checkpoint L1 block's state
-//! holds in every later one. The aggregation guest proves both slots there
-//! instead of `acceptRange` reading them for manifests in calldata.
+//! `publishDA` authenticates the blobs of its transaction against the
+//! position-bound `blobHashesRoot` of the Manifest and sets their positions in
+//! `publishedBitmap[BatchID]`, one bit per blob position. A bit is never
+//! cleared, so what holds in the checkpoint L1 block's state holds in every
+//! later one. The aggregation guest proves the bitmap of every Batch there
+//! and requires all `N` bits of a Batch of `N` blobs, `2^N - 1`. `N` is the
+//! `blobCount` the Batch's DA proof commits, which it derived from the
+//! Manifest's `encodedLength` as the contract does.
+//!
+//! The BatchID commits to the Manifest and so to its `blobHashesRoot`: the
+//! published blobs are the ones the DA proof opened.
 use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
-use alloy_sol_types::SolType;
 use alloy_trie::{Nibbles, proof::verify_proof};
 use anyhow::{Context, Result, ensure};
-use metis_da::Manifest;
 use serde::{Deserialize, Serialize};
 
 use crate::history::rlp_item;
 
-/// Storage slot of `L1Settlement.batchBlobCount`.
-pub const BATCH_BLOB_COUNT_SLOT: u64 = 10;
-/// Storage slot of `L1Settlement.publications`.
-pub const PUBLICATIONS_SLOT: u64 = 11;
-/// Domain of a PublicationID (`BatchManifest.sol`).
-pub const PUBLICATION_TAG: &[u8] = b"METIS_PUBLICATION_V1";
+/// Storage slot of `L1Settlement.publishedBitmap`
+/// (`L1Settlement.PUBLISHED_BITMAP_SLOT`).
+pub const PUBLISHED_BITMAP_SLOT: u64 = 10;
+/// Most blobs of a Batch the bitmap has a bit for. The protocol's limit is
+/// lower: 133, the blobs of 16 MiB.
+pub const MAX_BLOBS: u32 = 256;
 
-/// One blob transaction of a Batch.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct Publication {
-    /// Blobs it carried.
-    pub count: u32,
-    /// Storage proof of `publications[PublicationID]`.
-    pub proof: Vec<Vec<u8>>,
-}
-
-/// The registration and publications of one Batch.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct BatchPublications {
-    /// `abi.encode(BatchManifest)`.
-    pub manifest: Vec<u8>,
-    /// Storage proof of `batchBlobCount[BatchID]`.
-    pub registration: Vec<Vec<u8>>,
-    /// Adjacent publications covering every blob once, in blob order.
-    pub publications: Vec<Publication>,
-}
-
-/// What authenticates the Batches of a settlement as registered and
-/// published. Nothing in it is trusted.
+/// What authenticates the Batches of a settlement as published. Nothing in
+/// it is trusted.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PublicationWitness {
     /// RLP of the settlement's account in the checkpoint L1 block's state.
     pub account: Vec<u8>,
     /// Its proof under that block's state root.
     pub account_proof: Vec<Vec<u8>>,
-    /// One per Batch, in height order.
-    pub batches: Vec<BatchPublications>,
+    /// Per Batch, in height order, the storage proof of
+    /// `publishedBitmap[BatchID]`.
+    pub bitmaps: Vec<Vec<Vec<u8>>>,
 }
 
 /// `stateRoot` of an RLP execution header: its field 3.
@@ -86,27 +71,23 @@ pub fn mapping_slot(key: B256, slot: u64) -> B256 {
     keccak256(preimage)
 }
 
-/// `publicationId(instance, batch, offset, hashes)` of `BatchManifest.sol`.
-pub fn publication_id(instance: B256, batch: B256, offset: u32, hashes: &[B256]) -> B256 {
-    let mut preimage = Vec::with_capacity(32 * (6 + hashes.len()));
-    preimage.extend_from_slice(keccak256(PUBLICATION_TAG).as_slice());
-    preimage.extend_from_slice(instance.as_slice());
-    preimage.extend_from_slice(batch.as_slice());
-    preimage.extend_from_slice(&U256::from(offset).to_be_bytes::<32>());
-    preimage.extend_from_slice(&U256::from(5 * 32).to_be_bytes::<32>());
-    preimage.extend_from_slice(&U256::from(hashes.len()).to_be_bytes::<32>());
-    for hash in hashes {
-        preimage.extend_from_slice(hash.as_slice());
-    }
-    keccak256(preimage)
+/// The value of `publishedBitmap[BatchID]` once every one of `blobs` blob
+/// positions is published: `2^blobs - 1`.
+pub fn full_bitmap(blobs: u32) -> Result<U256> {
+    ensure!(
+        (1..=MAX_BLOBS).contains(&blobs),
+        "blob count outside the bitmap"
+    );
+    Ok(U256::MAX >> (MAX_BLOBS - blobs))
 }
 
 /// Require storage slot `slot` under `root` to hold the nonzero `value`.
-fn prove_slot(root: B256, slot: B256, value: u32, proof: &[Vec<u8>]) -> Result<()> {
+fn prove_slot(root: B256, slot: B256, value: U256, proof: &[Vec<u8>]) -> Result<()> {
+    ensure!(!value.is_zero(), "a zero slot has no leaf");
     // A storage value is the RLP of its big-endian bytes without leading zeros.
-    let bytes = value.to_be_bytes();
-    let trimmed = &bytes[value.leading_zeros() as usize / 8..];
-    let mut expected = Vec::with_capacity(5);
+    let bytes = value.to_be_bytes::<32>();
+    let trimmed = &bytes[value.leading_zeros() / 8..];
+    let mut expected = Vec::with_capacity(33);
     if trimmed.len() != 1 || trimmed[0] >= 0x80 {
         expected.push(0x80 + trimmed.len() as u8);
     }
@@ -121,15 +102,14 @@ fn prove_slot(root: B256, slot: B256, value: u32, proof: &[Vec<u8>]) -> Result<(
     .map_err(|e| anyhow::anyhow!("storage proof: {e}"))
 }
 
-/// Require every Batch of `batches` (BatchIDs in height order) to be
-/// registered and its blobs covered exactly once by recorded publications, in
-/// the storage of `settlement` under `state_root`.
+/// Require every blob position of every Batch of `batches` (BatchID and blob
+/// count, in height order) to be published in the storage of `settlement`
+/// under `state_root`.
 pub fn authenticate_publications(
     witness: &PublicationWitness,
     state_root: B256,
     settlement: Address,
-    instance: B256,
-    batches: &[B256],
+    batches: &[(B256, u32)],
 ) -> Result<()> {
     let nodes: Vec<Bytes> = witness
         .account_proof
@@ -146,44 +126,17 @@ pub fn authenticate_publications(
     let storage = storage_root(&witness.account)?;
 
     ensure!(
-        witness.batches.len() == batches.len(),
+        witness.bitmaps.len() == batches.len(),
         "one publication witness per Batch"
     );
-    for (batch, id) in witness.batches.iter().zip(batches) {
-        let manifest =
-            <Manifest as SolType>::abi_decode(&batch.manifest).context("Batch manifest")?;
-        ensure!(manifest.id() == *id, "manifest is not the Batch's");
-        let hashes = &manifest.blobVersionedHashes;
-        let total = u32::try_from(hashes.len()).context("blob count")?;
-        ensure!(total != 0, "Batch without blobs");
+    for (proof, (id, blobs)) in witness.bitmaps.iter().zip(batches) {
         prove_slot(
             storage,
-            mapping_slot(*id, BATCH_BLOB_COUNT_SLOT),
-            total,
-            &batch.registration,
+            mapping_slot(*id, PUBLISHED_BITMAP_SLOT),
+            full_bitmap(*blobs)?,
+            proof,
         )
-        .context("Batch is not registered")?;
-
-        let mut offset = 0u32;
-        for publication in &batch.publications {
-            let end = offset
-                .checked_add(publication.count)
-                .filter(|end| publication.count != 0 && *end <= total)
-                .context("publication outside the Batch")?;
-            let slice = &hashes[offset as usize..end as usize];
-            prove_slot(
-                storage,
-                mapping_slot(
-                    publication_id(instance, *id, offset, slice),
-                    PUBLICATIONS_SLOT,
-                ),
-                1,
-                &publication.proof,
-            )
-            .context("publication is not recorded")?;
-            offset = end;
-        }
-        ensure!(offset == total, "publications do not cover the Batch");
+        .with_context(|| format!("Batch {id} is not published in full"))?;
     }
     Ok(())
 }

@@ -1,13 +1,15 @@
 //! Range inputs from a Metis history archive (`spec/testvectors/*history.tar.gz`):
 //! `manifest.json`, `authority.json`, `evidence.json`, `commitments.json`
-//! and, per height h, `h.ssz`, `h.witness.rlp`, the execution or candidate
-//! header and `h.history.json` where the height needs one.
+//! and, per height h, the signed record `h.ssz`, `h.witness.rlp`, the
+//! execution or candidate header and `h.history.json` where the height needs
+//! one. The range inputs carry the unsigned `ReplayInputs` of each record,
+//! as a Batch's blobs do.
 use crate::{HeightInput, L1Source, OutboxState, ParentInput, RollupConfig, Start};
 use alloy_primitives::B256;
 use alloy_rlp::Header;
 use anyhow::{Context, Result};
 use metis_execution_stf::replay::RangeReplay;
-use metis_protocol::normal::{Head, ReplayRecord, WitnessSections};
+use metis_protocol::normal::{Head, ReplayInputs, ReplayRecord, WitnessSections};
 use serde_json::Value;
 use ssz::{Decode, Encode};
 use std::{collections::HashMap, io::Read, path::Path};
@@ -111,8 +113,10 @@ impl Archive {
                 .as_deref()
                 .map(serde_json::from_str)
                 .transpose()?;
-            replay.advance(
-                &input.record,
+            let record = ReplayInputs::from_ssz_bytes(&input.record)
+                .map_err(|e| anyhow::anyhow!("record SSZ: {e:?}"))?;
+            replay.advance_unsigned(
+                record,
                 &input.witness,
                 &input.header,
                 &[],
@@ -126,12 +130,17 @@ impl Archive {
         Ok((replay, last))
     }
 
+    /// The signed record of height `h`, as the archive holds it.
+    pub fn signed_record(&self, h: u64) -> Result<ReplayRecord> {
+        ReplayRecord::decode_canonical(self.read(&format!("{h}.ssz"))?)
+    }
+
     /// Start after `parent`, whose cursor `parent_replay` holds. The L1
     /// source and L1Origin record are opened by the witness of `parent + 1`,
-    /// which must open the `L1_ANCHOR` leaf.
+    /// which must open the `L1_ANCHOR` leaf; its execution witness also
+    /// carries the execution header the parent names.
     pub fn start_after(&self, parent: u64, parent_replay: &RangeReplay) -> Result<Start> {
-        let record = ReplayRecord::from_ssz_bytes(self.read(&format!("{parent}.ssz"))?)
-            .map_err(|e| anyhow::anyhow!("record SSZ: {e:?}"))?;
+        let record = self.signed_record(parent)?;
         let witness = self.read(&format!("{}.witness.rlp", parent + 1))?;
         let sections = WitnessSections::decode(witness)?;
         // geth ExtWitness: [headers, codes, nodes, keys].
@@ -140,8 +149,14 @@ impl Archive {
             .into_iter()
             .map(|node| Ok(Header::decode_bytes(&mut &node[..], false)?.to_vec()))
             .collect::<Result<Vec<_>>>()?;
+        let execution_header = rlp_items(execution.first().context("missing witness headers")?)?
+            .into_iter()
+            .find(|raw| alloy_primitives::keccak256(raw).0 == record.header.execution_hash)
+            .context("missing parent execution header")?
+            .to_vec();
         Ok(Start::Parent(Box::new(ParentInput {
             header: record.header.as_ssz_bytes(),
+            execution_header,
             outbox: parent_replay.outbox().map(|c| OutboxState {
                 identity: c.identity,
                 root: c.root,
@@ -155,9 +170,8 @@ impl Archive {
 
     /// The inputs of height `h`.
     pub fn height(&self, h: u64) -> Result<HeightInput> {
-        let record = self.read(&format!("{h}.ssz"))?.to_vec();
-        let r = ReplayRecord::from_ssz_bytes(&record)
-            .map_err(|e| anyhow::anyhow!("record SSZ: {e:?}"))?;
+        let r = self.signed_record(h)?;
+        let record = r.replay_inputs().as_ssz_bytes();
         let header = match (r.header.kind, r.body.predicate) {
             (1, _) => self.read(&format!("{h}.header.rlp"))?.to_vec(),
             (3, 2) => self.read(&format!("{h}.candidate-header.rlp"))?.to_vec(),
