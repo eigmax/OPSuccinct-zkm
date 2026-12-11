@@ -173,7 +173,7 @@ pub fn export(
             serde_json::to_vec(&json!({"proof":marker,"bundle":bundle}))?,
         )?;
     }
-    let shrink_prover = zkm_prover::compact_shrink_prover::<Keccak256Suite>();
+    let shrink_prover = zkm_prover::compact_shrink_prover::<Keccak256Suite>(&shrink.vk);
     let machine = shrink_prover.machine();
     let mut chips = Vec::new();
     for (index, chip) in machine
